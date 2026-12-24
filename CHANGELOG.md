@@ -7,6 +7,8 @@ release notes until a stricter semver/tagging policy is formalized.
 
 ## [1.3.0-rc.11] - 2026-12-24
 
+- Built the Linux archive on Ubuntu 24.04 so the bundled media tools work
+  with the system libraries on the supported distribution.
 - Fixed Windows VMAF measurements when FFmpeg reads paths with a drive
   letter. Native builds now compare the desktop result against an independent
   FFmpeg invocation on the frozen reference.

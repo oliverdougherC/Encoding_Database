@@ -160,7 +160,9 @@ jobs:
 
   client-native-linux-build:
     name: client-native-linux-build
-    runs-on: ubuntu-latest
+    # Build and smoke-test on the supported glibc baseline. PyInstaller can
+    # bundle libmvec from the build host alongside the pinned FFmpeg binary.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
