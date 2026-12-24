@@ -170,12 +170,10 @@ class RuntimeLockTests(unittest.TestCase):
             )
 
     def test_build_runtime_lock_payload_records_selected_platform(self) -> None:
-        _platform_key, ffmpeg_path, ffprobe_path = self._runtime_paths()
-        payload = runtime_lock.build_runtime_lock_payload(
-            platform_key="mac",
-            ffmpeg_path=ffmpeg_path,
-            ffprobe_path=ffprobe_path,
-        )
+        with self._mock_runtime() as (_, ffmpeg_path, ffprobe_path, _runner):
+            payload = runtime_lock.build_runtime_lock_payload(
+                platform_key="mac", ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path,
+            )
 
         self.assertEqual(payload["schemaVersion"], 1)
         self.assertIn("mac", payload["platforms"])
@@ -185,6 +183,14 @@ class RuntimeLockTests(unittest.TestCase):
             ["libaom-av1", "libsvtav1", "libvpx-vp9", "libx264", "libx265"],
         )
         self.assertNotIn("h264_videotoolbox", payload["platforms"]["mac"]["capabilities"]["requiredEncoders"])
+
+    def test_native_runtime_paths_are_portable_manifest_entries(self):
+        platform, ffmpeg, ffprobe = self._runtime_paths()
+        entry = runtime_lock.build_runtime_lock_payload(
+            platform_key=platform, ffmpeg_path=ffmpeg, ffprobe_path=ffprobe,
+        )["platforms"][platform]
+        for name, path in (("ffmpeg", ffmpeg), ("ffprobe", ffprobe)):
+            self.assertEqual(entry[name]["relativePath"], f"bin/{platform}/{Path(path).name}")
 
     def test_stage_runtime_resource_dir_filters_to_selected_platform(self) -> None:
         lock_payload = {

@@ -1102,6 +1102,9 @@ export async function persistDerivedResultRecord(
     : await write(client);
 }
 
+/** Legacy callers must compute from locked source rows in the same transaction
+ * used for publication. The default recompute callback owns those locks; exact-ID
+ * membership alone cannot certify a stale caller-provided numeric snapshot. */
 export async function persistDerivedResultAggregate(
   client: DerivedResultPersistenceClient,
   input: RebuildDerivedResultAggregateFromAnalysesInput,

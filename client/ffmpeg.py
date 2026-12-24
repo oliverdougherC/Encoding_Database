@@ -477,13 +477,6 @@ def _sha256_path(path: str) -> Optional[str]:
         return None
 
 
-def _escape_ffmpeg_filter_path(path: str) -> str:
-    normalized = os.path.abspath(path).replace("\\", "/")
-    normalized = normalized.replace(":", "\\:")
-    normalized = normalized.replace("'", "\\'")
-    return normalized
-
-
 def resolve_vmaf_model_context(*, force_refresh: bool = False) -> Dict[str, Any]:
     global _VMAF_MODEL_CONTEXT_CACHE
     if _VMAF_MODEL_CONTEXT_CACHE is not None and not force_refresh:
@@ -521,10 +514,6 @@ def resolve_vmaf_model_context(*, force_refresh: bool = False) -> Dict[str, Any]
     filename = str(manifest.get("filename") or "").strip()
     bundle_relative_path = str(manifest.get("bundleRelativePath") or "").strip()
     expected_sha = str(manifest.get("sha256") or "").strip().lower()
-    filter_options = manifest.get("filterOptions") if isinstance(manifest.get("filterOptions"), dict) else {}
-    log_fmt = str(filter_options.get("log_fmt") or "json").strip() or "json"
-    log_path = str(filter_options.get("log_path") or "-").strip() or "-"
-
     context.update({
         "metricModelId": metric_model_id or None,
         "metricModelVersion": metric_model_version or None,
@@ -559,22 +548,13 @@ def resolve_vmaf_model_context(*, force_refresh: bool = False) -> Dict[str, Any]
         _VMAF_MODEL_CONTEXT_CACHE = dict(context)
         return dict(context)
 
-    escaped_path = _escape_ffmpeg_filter_path(model_path)
-    context["filter"] = f"libvmaf=model='path={escaped_path}':log_fmt={log_fmt}:log_path={log_path}"
+    # Nested libvmaf options parse drive letters as option separators. Use
+    # constant relative names inside the private working directory.
+    context["filter"] = "libvmaf=model='path=model.json':log_fmt=json:log_path=vmaf.json:n_threads=1"
     context["available"] = True
     context["reason"] = "ok"
     _VMAF_MODEL_CONTEXT_CACHE = dict(context)
     return dict(context)
-
-
-def _vmaf_filter_candidates() -> List[Dict[str, str]]:
-    context = resolve_vmaf_model_context()
-    if not context.get("available"):
-        return []
-    return [{
-        "filter": str(context["filter"]),
-        "metricModelId": str(context["metricModelId"]),
-    }]
 
 
 def canonical_quality_filter(frame_rate: Any, metric_filter: str) -> str:
@@ -603,40 +583,38 @@ def _reference_quality_filter(input_path: str, encoded_path: str, metric_filter:
 
 
 def compute_vmaf_metrics(input_path: str, encoded_path: str) -> Dict[str, Any]:
-    for candidate in _vmaf_filter_candidates():
+    context = resolve_vmaf_model_context()
+    if not context.get("available"):
+        return {}
+    try:
+        graph = _reference_quality_filter(input_path, encoded_path, context["filter"])
+        expected_frames = probe_video_stream_metrics(input_path)["sourceFrameCount"]
         with tempfile.TemporaryDirectory(prefix="encodingdb-vmaf-") as directory:
-            log_path = os.path.join(directory, "vmaf.json")
-            # libvmaf treats '-' as a filename, unlike FFmpeg's stdout sink.
-            metric_filter = re.sub(r":log_path=[^:]*", "", candidate["filter"])
-            metric_filter += f":log_path='{_escape_ffmpeg_filter_path(log_path)}':n_threads=1"
-            try:
-                graph = _reference_quality_filter(input_path, encoded_path, metric_filter)
-                expected_frames = probe_video_stream_metrics(input_path)["sourceFrameCount"]
-            except (ValueError, TypeError):
+            with open(context["modelPath"], "rb") as model:
+                data = model.read()
+            # Verify the exact copy used by this invocation, even on a cache hit.
+            if hashlib.sha256(data).hexdigest() != context["expectedSha256"]:
                 return {}
+            with open(os.path.join(directory, "model.json"), "xb") as staged:
+                staged.write(data)
+            binary = config.ffmpeg_exe()
             cmd = [
-                config.ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "info",
-                "-i", encoded_path,
-                "-i", input_path,
-                "-lavfi", graph,
-                "-f", "null", "-",
+                os.path.abspath(binary) if os.path.dirname(binary) else binary,
+                "-y", "-hide_banner", "-loglevel", "info",
+                "-i", os.path.abspath(encoded_path),
+                "-i", os.path.abspath(input_path),
+                "-lavfi", graph, "-f", "null", "-",
             ]
-            try:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                      **hidden_console_kwargs())
-                if proc.returncode != 0:
-                    continue
-                if os.path.isfile(log_path):
-                    with open(log_path, encoding="utf-8") as handle:
-                        report = handle.read()
-                else:
-                    report = proc.stdout or ""
-            except Exception:
-                continue
-            parsed = _parse_vmaf_report(report, model_id=candidate["metricModelId"])
-            if parsed and parsed.get("vmafFrameCount") == expected_frames:
-                return parsed
-    return {}
+            proc = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, **hidden_console_kwargs())
+            if proc.returncode != 0:
+                return {}
+            with open(os.path.join(directory, "vmaf.json"), encoding="utf-8") as handle:
+                report = handle.read()
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return {}
+    parsed = _parse_vmaf_report(report, model_id=context["metricModelId"])
+    return parsed if parsed and parsed.get("vmafFrameCount") == expected_frames else {}
 
 
 def compute_vmaf(input_path: str, encoded_path: str) -> Optional[float]:

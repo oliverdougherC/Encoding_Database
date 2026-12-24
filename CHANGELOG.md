@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog, and this repository uses date-stamped
 release notes until a stricter semver/tagging policy is formalized.
 
+## [1.3.0-rc.11] - 2026-12-24
+
+- Fixed Windows VMAF measurements when FFmpeg reads paths with a drive
+  letter. Native builds now compare the desktop result against an independent
+  FFmpeg invocation on the frozen reference.
+- Fixed Windows cancellation and publication locking. Collectors still wait
+  for outstanding uploads and response readers before starting timed work.
+- Restricted submission redirects, bounded token responses and validated
+  upload identifiers. Kept the measurement identity at client/0.3.9 for
+  existing campaigns. Protocol 7.1 and the frozen suite remain unchanged.
+- Updated the benchmark browser, mobile results, filters and download checks.
+  Hardened ingestion, public responses, media processing and proxy logs.
+
 ## [1.3.0-rc.10] - 2026-10-05
 
 Release candidate for the targeted PR #23 recovery correction (F8). Publish

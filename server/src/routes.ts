@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import type { Prisma } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { prisma } from './db.js';
 import crypto from 'node:crypto';
 import { BoundedTtlCache } from './cache.js';
@@ -9,12 +9,25 @@ import {
   parseAnalyticsFilters,
 } from './analytics.js';
 import { buildDecisionPayload, type DecisionCandidate, type EvidenceTier } from './v7/decision.js';
-import { isPublicCorpusBusyError, loadPublicCorpusPage } from './v7/corpusQuery.js';
+import { isCorpusSort, buildPublicCorpusAggregationSql, isPublicCorpusBusyError, loadPublicCorpusPage } from './v7/corpusQuery.js';
+import { getPublicReferenceContextVersions } from './v7/corpus.js';
+import { MEASUREMENT_GROUP_STATE_VERSION, measurementGroupStateHashSql, measurementGroupScopeForDerived } from './v7/measurementGroup.js';
+import { loadActiveRecommendationContextIdentity } from './v7/recommendationPolicy.js';
 import { DiscoveryQueryError, loadCorpusDiscovery, parseDiscoveryFilters } from './v7/corpusDiscovery.js';
 import { buildPublicTestVideoCatalog } from './v7/suite.js';
 import { createArtifactPipelineRouter } from './v7/artifacts.js';
 
 const router = Router();
+// Express also represents repeated parameters as arrays. Reject ambiguous
+// values before the typed filters, analytics and cache keys consume them.
+router.use(['/corpus', '/query', '/analytics'], (req, res, next) => {
+  const params = Object.entries(req.query);
+  if (params.length > 100 || params.some(([key, value]) =>
+    key.length > 100 || typeof value !== 'string' || value.length > 1024)) {
+    return res.status(400).json({ error: 'Use one short value per query parameter' });
+  }
+  next();
+});
 router.use(createArtifactPipelineRouter());
 
 type BenchmarkRow = Awaited<ReturnType<typeof prisma.benchmark.findMany>>[number];
@@ -34,7 +47,7 @@ const VALID_RESOLUTIONS = ['480p', '720p', '1080p', '1440p', '4k'] as const;
 const benchmarkSchema = z.object({
   cpuModel: z.string().min(3).max(200),
   gpuModel: z.string().max(200).optional().nullable(),
-  ramGB: z.coerce.number().int().nonnegative(),
+  ramGB: z.coerce.number().int().nonnegative().max(2_147_483_647),
   os: z.string().min(3).max(100),
   codec: z.string().min(1).max(64),
   preset: z.string().min(1).max(64),
@@ -243,36 +256,159 @@ function canonicalWorkloadIdForFilters(filters: ReturnType<typeof parseAnalytics
   return filters.workloadId ?? `${filters.contentClass}-${filters.resolution}`;
 }
 
-async function loadCanonicalLeaderboardRecords(filters: ReturnType<typeof parseAnalyticsFilters>) {
+export async function loadCanonicalLeaderboardRecords(filters: ReturnType<typeof parseAnalyticsFilters>, client: PrismaClient = prisma,
+  publicContexts: ReadonlySet<string> = getPublicReferenceContextVersions()) {
   const workloadId = canonicalWorkloadIdForFilters(filters);
-  return prisma.derivedResult.findMany({
-    where: {
-      kind: 'WORKLOAD',
-      invalidatedAt: null,
-      workloadId,
-      acceptedRunCount: { gte: filters.minSamples },
-      scoreContext: {
-        formulaVersion: CANONICAL_PL_SCORE_VERSION,
+  const active = loadActiveRecommendationContextIdentity();
+  const contexts = [...new Set([...publicContexts, ...(active ? [active.contextVersion] : [])])];
+  if (!contexts.length) return [];
+  return client.$transaction(async tx => {
+    await tx.$executeRaw`SELECT set_config('statement_timeout', '15000', true), set_config('jit', 'off', true), set_config('max_parallel_workers_per_gather', '0', true)`;
+    const candidates = await tx.derivedResult.findMany({
+      where: {
+        kind: 'WORKLOAD',
+        invalidatedAt: null,
         workloadId,
-        benchmarkProtocol: {
-          state: 'ACTIVE',
+        ...(filters.environmentId ? { environmentId: filters.environmentId } : {}),
+        ...(filters.environmentFingerprint ? { environment: { fingerprint: filters.environmentFingerprint } } : {}),
+        ...(filters.scoreContextId ? { scoreContextId: filters.scoreContextId } : {}),
+        acceptedRunCount: { gte: filters.minSamples },
+        plTotal: { not: null },
+        scoreContext: {
+          formulaVersion: CANONICAL_PL_SCORE_VERSION,
+          contextVersion: { in: contexts },
+          workloadId,
+          benchmarkProtocol: {
+            state: 'ACTIVE',
+          },
         },
       },
-    },
-    include: {
-      environment: true,
-      recipe: true,
-      scoreContext: {
-        include: {
-          benchmarkProtocol: true,
+      include: {
+        environment: true,
+        recipe: true,
+        scoreContext: {
+          include: {
+            benchmarkProtocol: true,
+          },
         },
       },
-    },
-    orderBy: [
-      { recipe: { preset: 'asc' } },
-      { createdAt: 'asc' },
-    ],
-  });
+      orderBy: [
+        { recipe: { preset: 'asc' } },
+        { createdAt: 'asc' },
+      ],
+      take: 501,
+    });
+    // Refuse a partial ranking: unbounded hydration must not silently omit a winner.
+    if (candidates.length > 500) throw Object.assign(new Error('Analytics candidate capacity exceeded'), { code: 'CORPUS_REBUILD_PENDING' });
+    const eligibleCandidates = candidates.filter(row => !active || row.scoreContext.contextVersion !== active.contextVersion
+      || (row.scoreContext.formulaVersion === active.formulaVersion && row.scoreContext.qualityModelId === active.qualityModelId
+        && row.scoreContext.benchmarkProtocol.protocolVersion === active.benchmarkProtocolVersion
+        && row.scoreContext.benchmarkProtocol.sourceSuiteVersion === active.sourceSuiteVersion
+        && asObject(row.scoreContext.referenceFrontier)?.contextHash === active.hash));
+    const ids = eligibleCandidates.map(row => row.id);
+    if (!ids.length) return [];
+    const cohorts = new Map(eligibleCandidates.map(row => [JSON.stringify([row.benchmarkProtocolId, row.workloadId, row.recipeId, row.environmentId]), row]));
+    // Read every run in each candidate cohort, including new/superseding evidence;
+    // unrelated cohorts sharing the workload cannot affect this certificate.
+    const cohortFilter = Prisma.sql`AND (${Prisma.join([...cohorts.values()].map(row => Prisma.sql`(
+      r."benchmarkProtocolId" = ${row.benchmarkProtocolId} AND r."workloadId" = ${row.workloadId}
+      AND r."recipeId" = ${row.recipeId} AND r."environmentId" = ${row.environmentId})`), ' OR ')})`;
+    const valid = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`${buildPublicCorpusAggregationSql(cohortFilter)},
+      certificates AS MATERIALIZED (
+        SELECT d.id, CASE WHEN b."protocolVersion" = '7.1'
+          AND EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id)
+          AND NOT EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id AND dependency."invalidatedAt" IS NOT NULL)
+          THEN ${measurementGroupStateHashSql(measurementGroupScopeForDerived(Prisma.raw('d.id')))} END AS hash
+        FROM "DerivedResult" d JOIN "BenchmarkProtocol" b ON b.id = d."benchmarkProtocolId"
+        WHERE d.id = ANY(${ids}::text[])
+      )
+      SELECT d.id FROM "DerivedResult" d JOIN "ScoreContext" c ON c.id = d."scoreContextId"
+      JOIN "BenchmarkProtocol" b ON b.id = d."benchmarkProtocolId"
+      JOIN certificates certificate ON certificate.id = d.id
+      JOIN grouped g ON g."benchmarkProtocolId" = d."benchmarkProtocolId" AND g."workloadId" = d."workloadId"
+        AND g."recipeId" = d."recipeId" AND g."environmentId" = d."environmentId" AND g."metricModelId" = c."qualityModelId"
+      WHERE d.id = ANY(${ids}::text[]) AND g.accepted > 0 AND (
+        (b."protocolVersion" <> '7.1'
+          AND (SELECT count(*) FROM "DerivedResultMember" m WHERE m."derivedResultId" = d.id) = g.accepted
+          AND (SELECT encode(sha256(convert_to(coalesce(jsonb_agg(m."qualityAnalysisId" ORDER BY m."qualityAnalysisId"), '[]'::jsonb)::text, 'UTF8')), 'hex')
+            FROM "DerivedResultMember" m WHERE m."derivedResultId" = d.id) = g."acceptedMembershipHash")
+        OR (b."protocolVersion" = '7.1'
+          AND d."evidenceSummary"->'measurementGroupSnapshot'->>'version' = ${MEASUREMENT_GROUP_STATE_VERSION}
+          AND (d."evidenceSummary"->'measurementGroupSnapshot'->>'rawAcceptedCount')::int = g.accepted
+          AND d."evidenceSummary"->'measurementGroupSnapshot'->>'rawAcceptedMembershipHash' = g."acceptedMembershipHash"
+          AND (d."evidenceSummary"->'measurementGroupSnapshot'->>'qualifiedCount')::int > 0
+          AND EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id)
+          AND NOT EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id AND dependency."invalidatedAt" IS NOT NULL)
+          AND (SELECT count(*) FROM "DerivedResultMember" m WHERE m."derivedResultId" = d.id) = (d."evidenceSummary"->'measurementGroupSnapshot'->>'qualifiedCount')::int
+          AND (SELECT encode(sha256(convert_to(coalesce(jsonb_agg(m."qualityAnalysisId" ORDER BY m."qualityAnalysisId" COLLATE "C"), '[]'::jsonb)::text, 'UTF8')), 'hex')
+            FROM "DerivedResultMember" m WHERE m."derivedResultId" = d.id) = d."evidenceSummary"->'measurementGroupSnapshot'->>'qualifiedMembershipHash'
+          AND certificate.hash = d."evidenceSummary"->'measurementGroupSnapshot'->>'stateHash')
+      )`);
+    const validIds = new Set(valid.map(row => row.id));
+    return candidates.filter(row => validIds.has(row.id));
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000, maxWait: 5_000 });
+}
+
+export async function loadCanonicalLeaderboardSelectors(filters: ReturnType<typeof parseAnalyticsFilters>, client: PrismaClient = prisma,
+  publicContexts: ReadonlySet<string> = getPublicReferenceContextVersions()) {
+  const workloadId = canonicalWorkloadIdForFilters(filters);
+  const active = loadActiveRecommendationContextIdentity();
+  const contexts = [...new Set([...publicContexts, ...(active ? [active.contextVersion] : [])])];
+  if (!contexts.length) return { environments: [], contexts: [] };
+  const scoreContextWhere: Prisma.ScoreContextWhereInput = {
+    formulaVersion: CANONICAL_PL_SCORE_VERSION,
+    contextVersion: { in: contexts },
+    workloadId,
+    benchmarkProtocol: { state: 'ACTIVE' },
+    ...(active ? { OR: [
+      { contextVersion: { not: active.contextVersion } },
+      { contextVersion: active.contextVersion, formulaVersion: active.formulaVersion, qualityModelId: active.qualityModelId,
+        benchmarkProtocol: { state: 'ACTIVE', protocolVersion: active.benchmarkProtocolVersion, sourceSuiteVersion: active.sourceSuiteVersion },
+        referenceFrontier: { path: ['contextHash'], equals: active.hash } },
+    ] } : {}),
+  };
+  const evidenceWhere: Prisma.DerivedResultWhereInput = {
+    kind: 'WORKLOAD', invalidatedAt: null, workloadId,
+    acceptedRunCount: { gte: filters.minSamples }, plTotal: { not: null }, scoreContext: scoreContextWhere,
+  };
+  const environmentWhere: Prisma.EnvironmentWhereInput = { derivedResults: { some: evidenceWhere } };
+  const contextWhere: Prisma.ScoreContextWhereInput = { ...scoreContextWhere, derivedResults: { some: evidenceWhere } };
+  const environmentSelect = { id: true, fingerprint: true, cpuModel: true, gpuModel: true,
+    physicalMemoryBytes: true, osName: true, osVersion: true } as const;
+  const contextSelect = { id: true, formulaVersion: true, contextVersion: true, qualityModelId: true,
+    workloadReferenceBitrateBps: true, transformConstants: true,
+    benchmarkProtocol: { select: { protocolVersion: true, sourceSuiteVersion: true } } } as const;
+  return client.$transaction(async tx => {
+    await tx.$executeRaw`SELECT set_config('statement_timeout', '15000', true), set_config('jit', 'off', true), set_config('max_parallel_workers_per_gather', '0', true)`;
+    // Selector identities carry no scores and remain available after a ranking is
+    // scoped. Query distinct owning rows rather than hydrating another ranking.
+    const environments = await tx.environment.findMany({ where: environmentWhere, select: environmentSelect, orderBy: { id: 'asc' }, take: 500 });
+    const scoreContexts = await tx.scoreContext.findMany({ where: contextWhere, select: contextSelect, orderBy: { id: 'asc' }, take: 500 });
+    if ((filters.environmentId || filters.environmentFingerprint) && !environments.some(row =>
+      (!filters.environmentId || row.id === filters.environmentId) && (!filters.environmentFingerprint || row.fingerprint === filters.environmentFingerprint))) {
+      const selected = await tx.environment.findFirst({ where: { ...environmentWhere,
+        ...(filters.environmentId ? { id: filters.environmentId } : {}),
+        ...(filters.environmentFingerprint ? { fingerprint: filters.environmentFingerprint } : {}) }, select: environmentSelect });
+      if (selected) { if (environments.length === 500) environments.pop(); environments.push(selected); }
+    }
+    if (filters.scoreContextId && !scoreContexts.some(row => row.id === filters.scoreContextId)) {
+      const selected = await tx.scoreContext.findFirst({ where: { ...contextWhere, id: filters.scoreContextId }, select: contextSelect });
+      if (selected) { if (scoreContexts.length === 500) scoreContexts.pop(); scoreContexts.push(selected); }
+    }
+    return {
+      environments: environments.map(row => {
+        const environment = { environmentId: row.id, environmentFingerprint: row.fingerprint, cpuModel: row.cpuModel,
+          gpuModel: row.gpuModel ?? '', ramGB: roundPhysicalMemoryBytesToGiB(row.physicalMemoryBytes), os: `${row.osName} ${row.osVersion}`.trim() };
+        return { ...environment, label: `${environment.cpuModel} / ${environment.gpuModel.trim() || 'CPU-only'} / ${environment.os}` };
+      }).sort((left, right) => left.label.localeCompare(right.label)),
+      contexts: scoreContexts.map(row => {
+        const context = deriveCanonicalContextIdentity(row);
+        const label = [context.referenceContextVersion, context.qualityModelId, `formula ${context.formulaVersion ?? 'unknown'}`, `protocol ${context.benchmarkProtocolVersion ?? 'unknown'}`]
+          .filter(Boolean).join(' / ');
+        return { ...context, label };
+      }).sort((left, right) => left.label.localeCompare(right.label)),
+    };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000, maxWait: 5_000 });
 }
 
 function deriveNativeRateControl(row: CanonicalLeaderboardRecord): DecisionCandidate['rateControl'] {
@@ -327,18 +463,25 @@ function roundPhysicalMemoryBytesToGiB(value: bigint | number | null | undefined
 }
 
 function deriveCanonicalContext(row: CanonicalLeaderboardRecord) {
-  const rawConstants = asObject(row.scoreContext.transformConstants);
+  return deriveCanonicalContextIdentity(row.scoreContext);
+}
+
+function deriveCanonicalContextIdentity(context: Pick<CanonicalLeaderboardRecord['scoreContext'],
+  'id' | 'formulaVersion' | 'contextVersion' | 'qualityModelId' | 'workloadReferenceBitrateBps' | 'transformConstants'> & {
+    benchmarkProtocol: { protocolVersion: string; sourceSuiteVersion: string };
+  }) {
+  const rawConstants = asObject(context.transformConstants);
   const qualityExponent = asFiniteNumber(rawConstants?.qualityExponent) ?? 2.4;
   const speedCurveRate = asFiniteNumber(rawConstants?.speedCurveRate) ?? 1.2;
   const speedSaturationRealtime = asFiniteNumber(rawConstants?.speedSaturationRealtime) ?? 4;
   return {
-    scoreContextId: row.scoreContext.id,
-    formulaVersion: row.scoreContext.formulaVersion,
-    benchmarkProtocolVersion: row.scoreContext.benchmarkProtocol.protocolVersion,
-    sourceSuiteVersion: row.scoreContext.benchmarkProtocol.sourceSuiteVersion,
-    qualityModelId: row.scoreContext.qualityModelId,
-    referenceContextVersion: row.scoreContext.contextVersion,
-    workloadReferenceBitrateBps: row.scoreContext.workloadReferenceBitrateBps,
+    scoreContextId: context.id,
+    formulaVersion: context.formulaVersion,
+    benchmarkProtocolVersion: context.benchmarkProtocol.protocolVersion,
+    sourceSuiteVersion: context.benchmarkProtocol.sourceSuiteVersion,
+    qualityModelId: context.qualityModelId,
+    referenceContextVersion: context.contextVersion,
+    workloadReferenceBitrateBps: context.workloadReferenceBitrateBps,
     qualityExponent,
     speedCurveRate,
     speedSaturationRealtime,
@@ -438,7 +581,7 @@ export function parseTelemetryFromNotes(notes: string | null | undefined): Parti
     if (v == null) return;
     const n = typeof v === 'number' ? v : (typeof v === 'string' ? Number(v) : NaN);
     if (!Number.isFinite(n)) return;
-    (out as Record<string, unknown>)[String(key)] = integer ? Math.round(n) : n;
+    (out as Record<string, unknown>)[String(key)] = integer && !Number.isInteger(n) ? NaN : n;
   };
 
   putNumber('gpuUtilAvg');
@@ -524,8 +667,7 @@ function logError(context: string, error: unknown): void {
     time: new Date().toISOString(),
     level: 'error',
     context,
-    error: error instanceof Error ? error.message : String(error),
-    stack: error instanceof Error ? error.stack : undefined,
+    error: error instanceof Error ? error.name : "Error",
   }));
 }
 
@@ -589,6 +731,11 @@ router.post('/submit', async (req, res) => {
     data.passes = 1;
   }
   _applyTelemetryFallback(data);
+  // Legacy clients can send telemetry inside notes. Validate the merged
+  // fields before hashing, looking up retries, or updating aggregates.
+  if (!benchmarkSchema.safeParse(data).success) {
+    return res.status(400).json({ error: 'Invalid telemetry in notes' });
+  }
   data.cpuFreqAvgMHz = normalizeCpuFreqMHz(data.cpuFreqAvgMHz);
   const contentClassValue = data.contentClass ?? 'mixed';
   const resolutionValue = data.resolution ?? '1080p';
@@ -602,7 +749,7 @@ router.post('/submit', async (req, res) => {
       return null;
     });
     if (existingByHash) {
-      return res.status(200).json(existingByHash);
+      return res.status(200).json({ ...existingByHash, notes: null });
     }
 
     // Heuristics: ensure plausible values
@@ -1244,14 +1391,14 @@ router.post('/submit', async (req, res) => {
     }));
 
     invalidateRouteCaches();
-    res.status(createdNew ? 201 : 200).json(row);
+    res.status(createdNew ? 201 : 200).json({ ...row, notes: null });
   } catch (err) {
     const errCode = (err as { code?: string })?.code;
     if (errCode === 'P2002') {
       // Unique constraint violation: return the existing row idempotently
       try {
         const existing = await findBenchmarkForPayloadHash(payloadHash);
-        if (existing) return res.status(200).json(existing);
+        if (existing) return res.status(200).json({ ...existing, notes: null });
       } catch (findErr) {
         logError('findExistingAfterP2002', findErr);
       }
@@ -1290,14 +1437,9 @@ const queryCache = new BoundedTtlCache<{ rows: ReturnType<typeof addDerivedBench
   ttlMs: QUERY_CACHE_TTL_MS,
   maxEntries: QUERY_CACHE_MAX_ENTRIES,
 });
-const analyticsCache = new BoundedTtlCache<unknown>({
-  ttlMs: QUERY_CACHE_TTL_MS,
-  maxEntries: QUERY_CACHE_MAX_ENTRIES,
-});
 
 export function invalidateRouteCaches(): void {
   queryCache.clear();
-  analyticsCache.clear();
 }
 
 // Whitelist of allowed sort fields to prevent injection
@@ -1515,7 +1657,7 @@ router.get('/query', async (req, res) => {
       wantTotal ? prisma.benchmark.count({ where }) : Promise.resolve(null),
     ]);
 
-    const rows = rawRows.map((row: BenchmarkRow) => addDerivedBenchmarkFields(row));
+    const rows = rawRows.map((row: BenchmarkRow) => addDerivedBenchmarkFields({ ...row, notes: null }));
     queryCache.set(cacheKey, { rows, totalCount });
 
     if (totalCount != null) {
@@ -1532,6 +1674,9 @@ router.get('/query', async (req, res) => {
 router.get('/corpus', async (req, res) => {
   try {
     const query = req.query as Record<string, string | undefined>;
+    if (query.sort && !isCorpusSort(query.sort)) {
+      return res.status(400).json({ error: 'Unsupported corpus sort field' });
+    }
     const { rows, totalCount } = await loadPublicCorpusPage(prisma, query, {
       take: parseTakeParam(query.limit), skip: parseSkipParam(query.skip),
     });
@@ -1560,11 +1705,9 @@ router.get('/analytics/leaderboards', async (req, res) => {
   try {
     const query = req.query as Record<string, string | undefined>;
     const filters = parseAnalyticsFilters(query);
-    const cacheKey = JSON.stringify({ path: 'leaderboards', filters });
-    const cached = analyticsCache.get(cacheKey);
-    if (cached) return res.json(cached);
-
-    const canonicalRows = await loadCanonicalLeaderboardRecords(filters);
+    const canonicalRows = (filters.environmentId || filters.environmentFingerprint) && filters.scoreContextId
+      ? await loadCanonicalLeaderboardRecords(filters) : [];
+    const selectors = await loadCanonicalLeaderboardSelectors(filters);
     const canonicalCandidates = canonicalRows.map((row) => decisionCandidateFromCanonicalDerivedResult(row, filters));
     const hasExactEnvironment = Boolean(filters.environmentId || filters.environmentFingerprint);
     const hasExactContext = Boolean(filters.scoreContextId);
@@ -1604,17 +1747,8 @@ router.get('/analytics/leaderboards', async (req, res) => {
       },
       scopedCandidates,
     );
-    payload.environmentScope.available = Array.from(new Map(canonicalCandidates.map((candidate) => {
-      const environment = candidate.hardwareContext;
-      const label = `${environment.cpuModel} / ${environment.gpuModel.trim() || 'CPU-only'} / ${environment.os}`;
-      return [environment.environmentFingerprint || environment.environmentId, { ...environment, label }];
-    })).values()).sort((left, right) => left.label.localeCompare(right.label));
-    payload.contextScope.available = Array.from(new Map(canonicalCandidates.map((candidate) => {
-      const context = candidate.context;
-      const label = [context.referenceContextVersion, context.qualityModelId, `formula ${context.formulaVersion ?? 'unknown'}`, `protocol ${context.benchmarkProtocolVersion ?? 'unknown'}`]
-        .filter(Boolean).join(' / ');
-      return [context.scoreContextId, { ...context, label }];
-    })).values()).sort((left, right) => left.label.localeCompare(right.label));
+    payload.environmentScope.available = selectors.environments;
+    payload.contextScope.available = selectors.contexts;
     if (!hasExactEnvironment || !hasExactContext) {
       payload.rows = [];
       payload.recommendation = {
@@ -1627,10 +1761,10 @@ router.get('/analytics/leaderboards', async (req, res) => {
       payload.environmentScope.exact = hasExactEnvironment;
       payload.contextScope.exact = hasExactContext;
     }
-    analyticsCache.set(cacheKey, payload);
     res.json(payload);
   } catch (err) {
     logError('GET /analytics/leaderboards', err);
+    if (isPublicCorpusBusyError(err)) return res.setHeader('Retry-After', '2').status(503).json({ error: 'Analytics query capacity is temporarily unavailable; retry shortly' });
     res.status(500).json({ error: 'Failed to fetch leaderboards analytics' });
   }
 });
@@ -1643,10 +1777,6 @@ router.get('/analytics/hardware', async (req, res) => {
     }
     const query = req.query as Record<string, string | undefined>;
     const filters = parseAnalyticsFilters(query);
-    const cacheKey = JSON.stringify({ path: 'hardware', filters });
-    const cached = analyticsCache.get(cacheKey);
-    if (cached) return res.json(cached);
-
     const rows = await loadCanonicalLeaderboardRecords(filters);
     const scoped = rows.filter((row) => (
       (filters.environmentId || filters.environmentFingerprint)
@@ -1673,11 +1803,11 @@ router.get('/analytics/hardware', async (req, res) => {
       environmentFingerprint: row.environment.fingerprint,
       evidenceTier: row.evidenceTier,
     })).sort((left, right) => right.score - left.score);
-    analyticsCache.set(cacheKey, payload);
     res.json(payload);
   } catch (err) {
     if (err instanceof DiscoveryQueryError) return res.status(400).json({ error: err.message });
-    if (isPublicCorpusBusyError(err)) return res.setHeader('Retry-After', '2').status(503).json({ error: 'Corpus coverage is temporarily unavailable; retry shortly' });
+    if (isPublicCorpusBusyError(err)) return res.setHeader('Retry-After', '2').status(503).json({ error: req.query.mode !== undefined
+      ? 'Corpus coverage is temporarily unavailable; retry shortly' : 'Analytics query capacity is temporarily unavailable; retry shortly' });
     logError('GET /analytics/hardware', err);
     res.status(500).json({ error: 'Failed to fetch hardware analytics' });
   }
@@ -1691,10 +1821,6 @@ router.get('/analytics/encoders', async (req, res) => {
     }
     const query = req.query as Record<string, string | undefined>;
     const filters = parseAnalyticsFilters(query);
-    const cacheKey = JSON.stringify({ path: 'encoders', filters });
-    const cached = analyticsCache.get(cacheKey);
-    if (cached) return res.json(cached);
-
     const rows = await loadCanonicalLeaderboardRecords(filters);
     const scoped = rows.filter((row) => (
       (filters.environmentId || filters.environmentFingerprint)
@@ -1720,11 +1846,11 @@ router.get('/analytics/encoders', async (req, res) => {
       plScore: row.plTotal,
       evidenceTier: row.evidenceTier,
     })).sort((left, right) => left.encoderName.localeCompare(right.encoderName) || left.preset.localeCompare(right.preset));
-    analyticsCache.set(cacheKey, payload);
     res.json(payload);
   } catch (err) {
     if (err instanceof DiscoveryQueryError) return res.status(400).json({ error: err.message });
-    if (isPublicCorpusBusyError(err)) return res.setHeader('Retry-After', '2').status(503).json({ error: 'Corpus coverage is temporarily unavailable; retry shortly' });
+    if (isPublicCorpusBusyError(err)) return res.setHeader('Retry-After', '2').status(503).json({ error: req.query.mode !== undefined
+      ? 'Corpus coverage is temporarily unavailable; retry shortly' : 'Analytics query capacity is temporarily unavailable; retry shortly' });
     logError('GET /analytics/encoders', err);
     res.status(500).json({ error: 'Failed to fetch encoder analytics' });
   }

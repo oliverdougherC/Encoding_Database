@@ -118,6 +118,7 @@ async function fetchJson<T>(
     const url = search ? `${candidate}?${search}` : candidate;
     try {
       const res = await fetch(url, {
+        redirect: "error",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         next: { revalidate: BENCHMARKS_REVALIDATE_SECONDS },
       });

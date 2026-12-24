@@ -1,3 +1,4 @@
+import { ArrowRight } from "lucide-react";
 import { fetchEncoderDirectory } from "../lib/api";
 import type { EncoderDirectory } from "../lib/types";
 import DataUnavailable from "../components/DataUnavailable";
@@ -21,7 +22,7 @@ export default async function EncodersPage(_props: { searchParams?: Promise<Reco
           <p className={styles.codec}>{item.codecFamily.toUpperCase()}</p><h2>{item.encoderName}</h2>
           <p className={styles.meta}>{item.configurationCount.toLocaleString()} configuration{item.configurationCount === 1 ? "" : "s"}</p>
           <div className={styles.counts}><span><strong>{item.acceptedCount.toLocaleString()}</strong> accepted</span><span><strong>{item.suspectCount.toLocaleString()}</strong> suspect</span></div>
-          <a className="btn" href={`/?${new URLSearchParams(item.browseFilters).toString()}`} aria-label={`Browse results for ${item.encoderName}`}>Browse results</a>
+          <a className="btn" href={`/?${new URLSearchParams(item.browseFilters).toString()}`} aria-label={`Browse results for ${item.encoderName}`}>Browse results <ArrowRight size={15} aria-hidden="true" /></a>
         </article>)}
         {directory.items.length === 0 && <p className={styles.empty}>No encoder measurements are available yet. <a href="/run">Contribute a benchmark</a>.</p>}
       </section>

@@ -416,6 +416,8 @@ def main(argv=None):
             return 0
         if not re.fullmatch('[0-9a-f]{40}', args.client_source_sha):
             raise ValueError('Execution requires exact --client-source-sha (40 hex characters)')
+        if os.name != "posix":
+            raise ValueError("Matrix execution requires macOS or Linux for inherited locks and process groups")
         return execute(args, items)
     except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f'Matrix runner stopped: {exc}', file=sys.stderr)

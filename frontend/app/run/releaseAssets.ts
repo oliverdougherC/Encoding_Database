@@ -89,7 +89,7 @@ export interface DownloadModel {
 // URL is live - and without ever resolving current asset names under another tag.
 export function downloadModel(env: Record<string, string | undefined>): DownloadModel {
   const base = (env[downloadBaseEnvVar] ?? "").trim().replace(/\/+$/, "");
-  const published = base.endsWith(`/download/${projectTag}`);
+  const published = base === `${repoReleases}/download/${projectTag}`;
   return {
     published,
     base,

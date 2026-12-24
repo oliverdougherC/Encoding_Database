@@ -14,6 +14,7 @@ import {
   createArtifactPipelineRouter,
   inferBitDepth,
   inferMediaContainerFromFormatName,
+  mergeArtifactPipelineConfig,
   startArtifactPipelineBackgroundWork,
 } from '../dist/v7/artifacts.js';
 import { createDefaultDerivedRecomputeCallback } from '../dist/v7/artifacts.js';
@@ -30,6 +31,7 @@ import {
 } from '../dist/v7/persistence.js';
 import { resolveQualityAnalysisExecutionPlan } from '../dist/qualityAnalysis.js';
 import { loadAuthoritativeSuiteManifest } from '../dist/v7/suite.js';
+import { nativeProcessSignal } from '../dist/v7/nativeProcess.js';
 
 const ARTIFACT_BYTES = Buffer.from('artifact-data');
 const ARTIFACT_SHA256 = '682709f36991fd3910d7343e6264dd5510bf02005fa6503a4878ff17530751d8';
@@ -41,6 +43,61 @@ const PRIMARY_QUALITY_PLAN = resolveQualityAnalysisExecutionPlan({
   frameRate: PRIMARY_CLIP.media.frameRate.numerator / PRIMARY_CLIP.media.frameRate.denominator,
   dynamicRange: 'sdr',
 }, 'unit-test-model.json');
+
+test('artifact configuration rejects invalid resource budgets without losing intentional zero values', () => {
+  for (const key of ['maxArtifactBytes', 'maxConcurrentUploads', 'maxPendingArtifacts', 'maxPendingAnalyses', 'analysisMaxConcurrent', 'analysisMaxAttempts', 'authRateLimitMax', 'uploadRateLimitMax', 'authRateLimitWindowMs', 'uploadRateLimitWindowMs', 'uploadTokenTtlMs', 'analysisPollIntervalMs', 'analysisLeaseMs']) {
+    for (const value of [NaN, Infinity, -1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => mergeArtifactPipelineConfig({ [key]: value }), new RegExp(key));
+    }
+  }
+  for (const key of ['storageQuotaBytes', 'storageReserveBytes', 'analysisRetryBackoffMs']) {
+    for (const value of [NaN, Infinity, -1, 1.5]) assert.throws(() => mergeArtifactPipelineConfig({ [key]: value }), new RegExp(key));
+  }
+  assert.throws(() => mergeArtifactPipelineConfig({ storageQuotaBytes: 0 }), /storageQuotaBytes/);
+  const config = mergeArtifactPipelineConfig({ storageReserveBytes: 0, analysisRetryBackoffMs: 0, storageQuotaBytes: null });
+  assert.equal(config.storageReserveBytes, 0);
+  assert.equal(config.analysisRetryBackoffMs, 0);
+  assert.equal(config.storageQuotaBytes, null);
+  assert.throws(() => new ArtifactPipelineService({}, {}, { ...config, maxConcurrentUploads: NaN }, SUITE_MANIFEST), /maxConcurrentUploads/, 'direct service construction must enforce the same resource limits');
+  assert.throws(() => mergeArtifactPipelineConfig({ analysisPollIntervalMs: 2_147_483_648 }), /timer delay/);
+  for (const key of ['ARTIFACT_UPLOAD_DEADLINE_MS', 'ARTIFACT_NATIVE_TIMEOUT_MS', 'ARTIFACT_PROBE_TIMEOUT_MS', 'ARTIFACT_RESERVATION_MS']) {
+    const prior = process.env[key];
+    try {
+      for (const value of ['NaN', 'Infinity', '0', '1.5', '86400001']) {
+        process.env[key] = value;
+        assert.throws(() => mergeArtifactPipelineConfig(undefined), new RegExp(key));
+      }
+    } finally {
+      if (prior === undefined) delete process.env[key]; else process.env[key] = prior;
+    }
+  }
+});
+
+test('production artifact configuration fails closed on missing secrets, unlimited storage and disabled media validation', () => {
+  const prior = { NODE_ENV: process.env.NODE_ENV, ARTIFACT_UPLOAD_SECRET: process.env.ARTIFACT_UPLOAD_SECRET, ARTIFACT_STORAGE_QUOTA_BYTES: process.env.ARTIFACT_STORAGE_QUOTA_BYTES };
+  process.env.NODE_ENV = 'production';
+  delete process.env.ARTIFACT_UPLOAD_SECRET;
+  delete process.env.ARTIFACT_STORAGE_QUOTA_BYTES;
+  try {
+    assert.throws(() => mergeArtifactPipelineConfig(undefined), /ARTIFACT_UPLOAD_SECRET/);
+    const valid = { uploadTokenSecret: 'f'.repeat(64), storageQuotaBytes: 10 * 1024 ** 3 };
+    for (const secret of ['short', 'encodingdb-artifact-secret-dev-only', 'replace_me'.repeat(8), 'production-placeholder-secret'.repeat(3)]) {
+      assert.throws(() => mergeArtifactPipelineConfig({ ...valid, uploadTokenSecret: secret }), /ARTIFACT_UPLOAD_SECRET/);
+    }
+    assert.throws(() => mergeArtifactPipelineConfig({ ...valid, storageQuotaBytes: null }), /storageQuotaBytes/);
+    assert.throws(() => mergeArtifactPipelineConfig({ ...valid, validateMediaBeforePublish: false }), /validateMediaBeforePublish/);
+    assert.equal(mergeArtifactPipelineConfig(valid).storageQuotaBytes, valid.storageQuotaBytes);
+    process.env.ARTIFACT_UPLOAD_SECRET = valid.uploadTokenSecret;
+    for (const quota of ['NaN', 'Infinity', '-1', '0', '1.5']) {
+      process.env.ARTIFACT_STORAGE_QUOTA_BYTES = quota;
+      assert.throws(() => mergeArtifactPipelineConfig(undefined), /storageQuotaBytes/);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
 
 test('diagnostic filter inputs restore source cadence after timestamp normalization for both streams', () => {
   for (const frameRate of [24, 60, 30000 / 1001]) {
@@ -703,6 +760,31 @@ async function startServer(router) {
   };
 }
 
+test('artifact routes hide unexpected server errors and reject malformed upload capabilities', async t => {
+  if (!CAN_BIND_LOOPBACK) return t.skip('Loopback listen is unavailable in this runtime');
+  const diagnostics = [];
+  t.mock.method(console, 'error', (...args) => diagnostics.push(args.join(' ')));
+  const router = createArtifactPipelineRouter({
+    persistence: {
+      getRunArtifact: async () => { throw new Error('database failure at /private/server/internal-path'); },
+      claimNextQueuedQualityAnalysis: async () => null,
+    },
+    onDerivedRecompute: async () => {},
+    config: { autoAnalyzeOnUpload: false },
+  });
+  const http = await startServer(router);
+  t.after(() => new Promise(resolve => http.server.close(resolve)));
+  const failed = await fetch(`${http.baseUrl}/v7/benchmark-runs/test/artifacts/ENCODED`);
+  assert.equal(failed.status, 500);
+  assert.deepEqual(await failed.json(), { error: 'Internal Server Error' });
+  assert.ok(diagnostics.some(message => message.includes('/private/server/internal-path')), 'unexpected failures must remain diagnosable in server logs');
+  for (const capability of ['malformed', 'invalid.invalid']) {
+    const rejected = await fetch(`${http.baseUrl}/v7/artifact-uploads/${capability}`, { method: 'PUT', body: 'x', headers: { 'content-type': 'application/octet-stream' } });
+    assert.equal(rejected.status, 401);
+    assert.match((await rejected.json()).error, /upload token/i);
+  }
+});
+
 async function createHarness(configOverrides = {}) {
   const fixtures = createFixtureCatalog();
   const persistence = new MemoryPersistence(fixtures);
@@ -1011,6 +1093,12 @@ test('run creation validates and persists canonical energy domains and decode ev
   assert.equal(created.json.benchmarkRun.decodeBenchmark.status, 'complete');
   assert.equal(created.json.benchmarkRun.decodeBenchmark.realTimeMultiple, 5);
   const stored = [...harness.persistence.runs.values()][0].run;
+  assert.ok(stored.clientQualityDebug);
+  assert.ok(!('clientQualityDebug' in created.json.benchmarkRun));
+  const publicResult = await requestJson(harness.baseUrl, '/v7/benchmark-runs/' + stored.id + '/artifacts/ENCODED');
+  assert.equal(publicResult.status, 200);
+  assert.ok(!('clientQualityDebug' in publicResult.json.benchmarkRun));
+  assert.ok(!('storageKey' in publicResult.json.artifact));
   assert.deepEqual(stored.energyDomains, created.json.benchmarkRun.energyDomains);
   assert.deepEqual(stored.decodeBenchmark, created.json.benchmarkRun.decodeBenchmark);
 });
@@ -1262,7 +1350,8 @@ test('duplicate payloads and upload retries remain idempotent without duplicatin
   );
   assert.equal(deduplicatedAuthorization.uploadRequired, false);
   assert.equal(deduplicatedAuthorization.reason, 'deduplicated-by-sha256');
-  assert.equal(deduplicatedAuthorization.artifact.storageKey, completed.artifact.storageKey);
+  assert.ok(!('storageKey' in deduplicatedAuthorization.artifact));
+  assert.equal(deduplicatedAuthorization.artifact.sha256, completed.artifact.sha256);
 });
 
 test('upload authorization enforces expiry, type, size, overwrite, and rate-ish controls', async (t) => {
@@ -1499,6 +1588,49 @@ test('startup reconciliation resumes durable pending authoritative analysis', as
   );
   assert.equal(completed.artifact.storageState, 'RETAINED');
   assert.equal(harness.analyzer.calls.length, 1);
+});
+
+test('background stop aborts immediately and waits for the durable retry write', async t => {
+  let analysisEntered, retryEntered, releaseRetry;
+  const analysisReady = new Promise(resolve => { analysisEntered = resolve; });
+  const retryReady = new Promise(resolve => { retryEntered = resolve; });
+  const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+  let signal, launches = 0, retryPersisted = false;
+  const analyzer = { async analyze() {
+    launches++;
+    signal = nativeProcessSignal.getStore();
+    analysisEntered();
+    await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('shutdown cancellation')), { once: true }));
+  } };
+  const harness = await createServiceHarness({ autoAnalyzeOnUpload: false }, analyzer, false);
+  t.after(async () => { releaseRetry(); await harness.service.stopBackgroundWork(); await harness.close(); });
+  const persistRetry = harness.persistence.markQualityAnalysisRetry.bind(harness.persistence);
+  harness.persistence.markQualityAnalysisRetry = async input => {
+    retryEntered(); await retryGate;
+    const saved = await persistRetry(input);
+    retryPersisted = true;
+    return saved;
+  };
+  const run = await createRunDirect(harness.service, harness.fixtures);
+  const authorization = await harness.service.authorizeUpload('127.0.0.1', run.bundle.run.id, 'ENCODED', {
+    sha256: ARTIFACT_SHA256, byteSize: ARTIFACT_BYTES.length, contentType: 'video/mp4',
+  });
+  const uploaded = await harness.service.acceptUploadStream('127.0.0.1', authorization.token, 'video/mp4', String(ARTIFACT_BYTES.length), Readable.from([ARTIFACT_BYTES]));
+  await harness.persistence.ensureQualityAnalysisQueued({ benchmarkRunId: uploaded.run.id, artifactId: uploaded.artifact.id,
+    metricModelId: PRIMARY_QUALITY_PLAN.metricModelId, analysisWorkerVersion: 'worker-v1', maxAttempts: 3 });
+  harness.service.startBackgroundWork();
+  await analysisReady;
+  let stopped = false;
+  const stopping = harness.service.stopBackgroundWork().then(() => { stopped = true; });
+  assert.equal(signal.aborted, true, 'stop must synchronously abort the running analysis');
+  await retryReady;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, false, 'shutdown must wait while persistence is still in flight');
+  releaseRetry();
+  await stopping;
+  assert.equal(retryPersisted, true);
+  harness.service.startBackgroundWork();
+  assert.equal(launches, 1, 'a stopped coordinator must not restart');
 });
 
 test('authoritative worker concurrency is bounded by configuration', async (t) => {

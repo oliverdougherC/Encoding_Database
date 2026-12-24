@@ -645,9 +645,10 @@ class CampaignJournal:
         def locked():
             path = self.queue_root / "measurement.lock"
             with path.open("a+b") as handle:
-                handle.seek(0)
-                handle.write(b"0")
-                handle.flush()
+                # Keep the lock inode stable without appending on every attempt.
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(b"0")
+                    handle.flush()
                 handle.seek(0)
                 if os.name == "nt":
                     import msvcrt

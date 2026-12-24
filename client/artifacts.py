@@ -1,12 +1,13 @@
 import hashlib
 import json
 import os
+import re
 import time
 from typing import Any, Callable, Dict, Optional
 
 from . import acknowledgments
 from .network import (SubmissionCancelled, SubmitError, _bounded_error_body,
-                      _event_cancelled, _load_requests, _read_response_body,
+                      _close_unread_response, _event_cancelled, _load_requests, _read_response_body,
                       _run_cancellable, retry_after_seconds)
 
 # C12: bounded, cooperatively cancellable artifact transport. Each phase runs
@@ -385,7 +386,7 @@ def submit_artifact_submission(
                     retry_after=retry_after_seconds(create_response.headers),
                 )
                 continue
-            if create_response.status_code >= 400:
+            if not 200 <= create_response.status_code < 300:
                 raise SubmitError(
                     f"run create rejected ({create_response.status_code})",
                     retryable=False,
@@ -398,7 +399,7 @@ def submit_artifact_submission(
                                              budget=create_budget, cancel_event=cancel_event)
         finally:
             try:
-                create_response.close()
+                _close_unread_response(create_response)
             except Exception:
                 pass
         if not isinstance(create_json, dict):
@@ -407,7 +408,7 @@ def submit_artifact_submission(
 
         benchmark_run = create_json.get("benchmarkRun")
         run_id = str((benchmark_run or {}).get("id") or "").strip()
-        if not run_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", run_id):
             last_error = SubmitError("run create response missing benchmarkRun.id", retryable=True)
             continue
 
@@ -465,7 +466,7 @@ def submit_artifact_submission(
                     retry_after=retry_after_seconds(auth_response.headers),
                 )
                 continue
-            if auth_response.status_code >= 400:
+            if not 200 <= auth_response.status_code < 300:
                 raise SubmitError(
                     f"upload authorization rejected ({auth_response.status_code})",
                     retryable=False,
@@ -478,7 +479,7 @@ def submit_artifact_submission(
                                            budget=auth_budget, cancel_event=cancel_event)
         finally:
             try:
-                auth_response.close()
+                _close_unread_response(auth_response)
             except Exception:
                 pass
         if not isinstance(auth_json, dict):
@@ -499,7 +500,7 @@ def submit_artifact_submission(
             return auth_json
 
         token = str(auth_json.get("token") or "").strip()
-        if not token:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", token) or len(token) > 8192:
             last_error = SubmitError("upload authorization missing token", retryable=True)
             continue
 
@@ -545,7 +546,7 @@ def submit_artifact_submission(
                     retry_after=retry_after_seconds(upload_response.headers),
                 )
                 continue
-            if upload_response.status_code >= 400:
+            if not 200 <= upload_response.status_code < 300:
                 raise SubmitError(
                     f"artifact upload rejected ({upload_response.status_code})",
                     retryable=False,
@@ -558,7 +559,7 @@ def submit_artifact_submission(
                                              budget=upload_budget, cancel_event=cancel_event)
         finally:
             try:
-                upload_response.close()
+                _close_unread_response(upload_response)
             except Exception:
                 pass
         if not isinstance(upload_json, dict):

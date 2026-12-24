@@ -38,7 +38,12 @@ def _snapshot(base: Path) -> dict:
     out = {}
     for path in sorted(base.rglob("*")):
         if path.is_file():
-            out[str(path.relative_to(base))] = _sha(path.read_bytes())
+            # Windows enforces byte-range locks even on an independent reader.
+            if os.name == "nt" and path == base / "host-phase" / "phase.lock":
+                info = path.stat()
+                out[str(path.relative_to(base))] = (info.st_ino, info.st_size, info.st_mtime_ns)
+            else:
+                out[str(path.relative_to(base))] = _sha(path.read_bytes())
     return out
 
 

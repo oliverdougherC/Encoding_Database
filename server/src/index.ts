@@ -20,6 +20,14 @@ export const app = express();
 
 const isProd = process.env.NODE_ENV === 'production';
 
+function integerSetting(name: string, fallback: number, max: number, min = 1): number {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
 function parseTrustProxySetting(value: string | undefined): boolean | number | string {
   const raw = String(value || '').trim();
   if (!raw) return false;
@@ -49,7 +57,8 @@ app.use(compression());
 
 // Request ID and logging
 app.use((req, _res, next) => {
-  (req as any).requestId = req.headers['x-request-id'] || uuidv4();
+  const requestId = req.get('x-request-id');
+  (req as any).requestId = requestId && /^[\w-]{1,80}$/.test(requestId) ? requestId : uuidv4();
   next();
 });
 morgan.token('id', (req: any) => req.requestId as string);
@@ -63,7 +72,8 @@ app.use(morgan((tokens: any, req, res) => {
     level: 'info',
     id: call('id'),
     method: call('method'),
-    url: call('url').replace(/(\/v7\/artifact-uploads\/)[^/?#]+/g, '$1[REDACTED]'),
+    url: req.method === 'PUT' || /artifact-uploads/i.test(req.originalUrl)
+      ? '[upload]' : req.originalUrl.split('?')[0],
     status: Number(call('status') || 0),
     length: call('res', 'content-length'),
     responseMs: Number(call('response-time') || 0),
@@ -113,7 +123,7 @@ app.use(express.json({
 
 // Optional HMAC verification for ingest endpoint
 const ingestSecret = process.env.INGEST_HMAC_SECRET || '';
-const maxSkewSeconds = Number(process.env.INGEST_MAX_SKEW_SECONDS || 300);
+const maxSkewSeconds = integerSetting('INGEST_MAX_SKEW_SECONDS', 300, 86_400);
 const seenSignatures = new Map<string, number>();
 
 function isReplay(sig: string, nowMs: number): boolean {
@@ -122,9 +132,10 @@ function isReplay(sig: string, nowMs: number): boolean {
   return false;
 }
 
-function rememberSignature(sig: string, nowMs: number): void {
-  const ttl = maxSkewSeconds * 1000;
-  seenSignatures.set(sig, nowMs + ttl);
+function rememberSignature(sig: string, nowMs: number, timestampSeconds: number): void {
+  // A future timestamp remains admissible beyond now + skew. Fence the digest
+  // until its signed timestamp actually leaves the acceptance window.
+  seenSignatures.set(sig, (timestampSeconds + maxSkewSeconds) * 1000 + 1);
   // Best-effort cleanup to avoid unbounded growth
   if (seenSignatures.size > 5000) {
     const cutoff = nowMs;
@@ -138,14 +149,14 @@ function rememberSignature(sig: string, nowMs: number): void {
 type TokenState = 'available' | 'in_flight' | 'used';
 type TokenMeta = { ip: string; expMs: number; state: TokenState };
 const tokenStore = new Map<string, TokenMeta>();
-const submitTokenTtlSeconds = Number(process.env.SUBMIT_TOKEN_TTL_SECONDS || 60);
+const submitTokenTtlSeconds = integerSetting('SUBMIT_TOKEN_TTL_SECONDS', 60, 86_400);
 const ingestModeRaw = String(process.env.INGEST_MODE || 'public').trim().toLowerCase();
 if (!['public', 'signed', 'hybrid'].includes(ingestModeRaw)) {
   throw new Error(`Invalid INGEST_MODE "${process.env.INGEST_MODE}". Expected public, signed, or hybrid.`);
 }
 const ingestMode = ingestModeRaw as 'public' | 'signed' | 'hybrid';
 const powEnabled = String(process.env.POW_ENABLED || '0') === '1';
-const powDifficulty = Math.max(0, Number(process.env.POW_DIFFICULTY || 0)); // leading zero hex chars approx
+const powDifficulty = integerSetting('POW_DIFFICULTY', 0, 64, 0); // leading zero hex chars
 
 // Periodic cleanup for in-memory stores to prevent memory leaks
 const CLEANUP_INTERVAL_MS = 60_000; // 1 minute
@@ -180,8 +191,8 @@ function ipRateLimitKey(req: express.Request): string {
   return normalizeIp(req.ip) || 'unknown';
 }
 
-const windowMs = Number(process.env.RATE_LIMIT_WINDOW_MS || 60_000);
-const maxReqs = Number(process.env.RATE_LIMIT_MAX || 300);
+const windowMs = integerSetting('RATE_LIMIT_WINDOW_MS', 60_000, 2_147_483_647);
+const maxReqs = integerSetting('RATE_LIMIT_MAX', 300, Number.MAX_SAFE_INTEGER);
 app.use(rateLimit({
   windowMs,
   max: maxReqs,
@@ -191,8 +202,8 @@ app.use(rateLimit({
   keyGenerator: ipRateLimitKey,
 }));
 
-const tokenWindowMs = Number(process.env.SUBMIT_TOKEN_RATE_WINDOW_MS || 60_000);
-const tokenMax = Number(process.env.SUBMIT_TOKEN_RATE_MAX || 60);
+const tokenWindowMs = integerSetting('SUBMIT_TOKEN_RATE_WINDOW_MS', 60_000, 2_147_483_647);
+const tokenMax = integerSetting('SUBMIT_TOKEN_RATE_MAX', 60, Number.MAX_SAFE_INTEGER);
 const tokenLimiter = rateLimit({
   windowMs: tokenWindowMs,
   max: tokenMax,
@@ -200,10 +211,13 @@ const tokenLimiter = rateLimit({
   legacyHeaders: false,
   keyGenerator: ipRateLimitKey,
 });
-app.use(['/submit-token', '/submit/token', '/health/token'], tokenLimiter);
+app.use(['/submit-token', '/submit/token', '/health/token'], (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+}, tokenLimiter);
 
-const submitWindowMs = Number(process.env.SUBMIT_RATE_WINDOW_MS || 60_000);
-const submitMax = Number(process.env.SUBMIT_RATE_MAX || 30);
+const submitWindowMs = integerSetting('SUBMIT_RATE_WINDOW_MS', 60_000, 2_147_483_647);
+const submitMax = integerSetting('SUBMIT_RATE_MAX', 30, Number.MAX_SAFE_INTEGER);
 app.post('/submit', rateLimit({
   windowMs: submitWindowMs,
   max: submitMax,
@@ -235,10 +249,15 @@ app.use('/submit', (req, res, next) => {
   const validateHmac = (): true | { code: number; error: string } => {
     if (!ingestSecret) return { code: 401, error: 'missing_secret' };
     const tsHeader = String(req.headers['x-timestamp'] || '');
-    const sigHeader = String(req.headers['x-signature'] || '');
+    const sigHeader = String(req.headers['x-signature'] || '').toLowerCase();
     const raw: Buffer | undefined = (req as any).rawBody;
     if (!tsHeader || !sigHeader || !raw) {
       return { code: 401, error: 'missing_signature' };
+    }
+    // Buffer.from(hex) silently truncates malformed input. Require an exact
+    // digest so spelling variants cannot bypass the replay cache.
+    if (!/^[0-9a-f]{64}$/.test(sigHeader)) {
+      return { code: 401, error: 'invalid_signature' };
     }
     const now = Date.now();
     const ts = Number(tsHeader);
@@ -263,7 +282,7 @@ app.use('/submit', (req, res, next) => {
       if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
         return { code: 401, error: 'invalid_signature' };
       }
-      rememberSignature(sigHeader, now);
+      rememberSignature(sigHeader, now, ts);
       return true;
     } catch {
       return { code: 401, error: 'signature_verification_failed' };
@@ -339,11 +358,13 @@ app.use('/submit', (req, res, next) => {
 });
 
 // Health endpoints
+let shuttingDown = false;
 app.get('/health/live', (_req, res) => {
   res.json({ status: 'ok' });
 });
 
 app.get('/health/ready', async (_req, res) => {
+  if (shuttingDown) return res.status(503).json({ status: 'degraded', error: 'shutting_down' });
   try {
     await prisma.$queryRaw`SELECT 1`;
     const corpus = await publicCorpusReadiness(prisma);
@@ -400,6 +421,8 @@ app.use((err: any, req: express.Request, res: express.Response, _next: express.N
   if (err && (err.type === 'entity.too.large' || err.status === 413)) {
     return res.status(413).json({ error: 'Payload Too Large' });
   }
+  if (err?.message === 'Not allowed by CORS') return res.status(403).json({ error: 'Origin denied' });
+  if (err instanceof URIError) return res.status(400).json({ error: 'Invalid request path' });
   if (err instanceof SyntaxError) {
     return res.status(400).json({ error: 'Invalid JSON' });
   }
@@ -408,7 +431,7 @@ app.use((err: any, req: express.Request, res: express.Response, _next: express.N
     level: 'error',
     id: (req as any).requestId,
     message: 'Unhandled error',
-    error: err && err.message ? err.message : String(err),
+    error: err?.name || 'Error',
   }));
   res.status(500).json({ error: 'Internal Server Error' });
 });
@@ -443,26 +466,28 @@ async function startServer() {
 }
 
 // Graceful shutdown
-async function shutdown(signal: string) {
+async function shutdown(signal: string, exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`\n${signal} received. Shutting down...`);
   stopCorpusRefresh?.();
-  stopArtifactPipelineBackgroundWork();
-  if (server) {
-    server.close(async () => {
-      try {
-        await disconnectDatabase();
-      } finally {
-        process.exit(0);
-      }
-    });
-  } else {
-    process.exit(0);
-  }
+  const stoppedBackground = stopArtifactPipelineBackgroundWork();
   // Force exit if not closed in time
   setTimeout(() => {
     console.error(JSON.stringify({ time: new Date().toISOString(), level: 'error', message: 'Forced shutdown' }));
     process.exit(1);
   }, 10_000).unref();
+  try {
+    await Promise.all([
+      stoppedBackground,
+      server ? new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) : Promise.resolve(),
+    ]);
+    await disconnectDatabase();
+    process.exit(exitCode);
+  } catch {
+    console.error('Graceful shutdown failed');
+    process.exit(1);
+  }
 }
 
 if (process.env.SKIP_SERVER_START !== '1') {
@@ -473,11 +498,11 @@ if (process.env.SKIP_SERVER_START !== '1') {
   // Crash guards
   process.on('unhandledRejection', (reason) => {
     console.error('Unhandled Rejection', reason);
-    shutdown('unhandledRejection');
+    void shutdown('unhandledRejection', 1);
   });
   process.on('uncaughtException', (error) => {
     console.error('Uncaught Exception', error);
-    shutdown('uncaughtException');
+    void shutdown('uncaughtException', 1);
   });
 
   // Start the server

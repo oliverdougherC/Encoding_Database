@@ -78,7 +78,7 @@ def _host_phase_lock_path() -> str:
 
     C11: two different queue directories on the same host still share one disk
     and network path, so measurement timing and publication cannot overlap even
-    across queues. The kernel releases flock/msvcrt ownership on process death,
+    across queues. The kernel releases lock ownership on process death,
     so a crash needs no stale-lock cleanup - and none is ever performed."""
     root = os.environ.get("ENCODINGDB_HOST_PHASE_DIR") or os.path.join(
         tempfile.gettempdir(), "encodingdb-host-phase-{}".format(getattr(os, "getuid", lambda: "shared")()))
@@ -86,36 +86,63 @@ def _host_phase_lock_path() -> str:
     return os.path.join(root, "phase.lock")
 
 
-def _host_phase_probe_held() -> bool:
-    """True when some process currently owns the host phase lock (advisory).
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
-    Fail-closed: an uninspectable lock file raises OSError; correctness never
-    depends on this probe - both phases acquire the lock non-blockingly before
-    doing timing-sensitive work, and the loser defers."""
-    path = _host_phase_lock_path()
-    try:
-        with open(path, "a+b") as handle:
-            if os.fstat(handle.fileno()).st_size == 0:
-                handle.write(b"0")
-                handle.flush()
-            if os.name == "nt":
-                import msvcrt
-                handle.seek(0)
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    return True
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                return False
-            import fcntl
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return True
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            return False
-    except OSError:
-        raise
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    _kernel.LockFileEx.restype = wintypes.BOOL
+    _kernel.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    _kernel.UnlockFileEx.restype = wintypes.BOOL
+
+
+def _lock_file(handle, *, exclusive: bool) -> None:
+    """Lock byte zero without waiting. Existing clients use this same byte."""
+    if os.name == "nt":
+        # Synchronous file handle, zero offset. A shared lock allows concurrent
+        # publishers while the separate queue write lock serializes mutations.
+        fail_immediately, exclusive_lock = 0x01, 0x02
+        flags = fail_immediately | (exclusive_lock if exclusive else 0)
+        if not _kernel.LockFileEx(msvcrt.get_osfhandle(handle.fileno()), flags,
+                                  0, 1, 0, ctypes.byref(_Overlapped())):
+            code = ctypes.get_last_error()
+            if code == 33:  # ERROR_LOCK_VIOLATION
+                raise BlockingIOError(errno.EAGAIN, "Host phase is busy")
+            raise ctypes.WinError(code)
+    else:
+        import fcntl
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
+
+
+def _unlock_file(handle) -> None:
+    if os.name == "nt":
+        if not _kernel.UnlockFileEx(msvcrt.get_osfhandle(handle.fileno()), 0,
+                                    1, 0, ctypes.byref(_Overlapped())):
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _host_phase_probe_held() -> bool:
+    """Probe with a fresh descriptor. Unexpected I/O errors must propagate."""
+    with open(_host_phase_lock_path(), "a+b") as handle:
+        try:
+            _lock_file(handle, exclusive=True)
+        except BlockingIOError:
+            return True
+        _unlock_file(handle)
+        return False
 
 
 def host_phase_busy() -> bool:
@@ -144,8 +171,7 @@ def host_phase_hold(role: str = "publication"):
     in either start order: the non-blocking acquire is the atomic arbiter, so
     neither side can slip between the other's probe and acquisition. Two
     publishers coexist (uploads are idempotent and time-insensitive); only
-    measurement timing needs the exclusive phase. (msvcrt has no shared lock,
-    so on Windows publishers serialize - deferral is always safe.) A busy lock
+    measurement timing needs the exclusive phase. A busy lock
     raises SpoolCapacityError - publishers defer, collectors exit 6 - while any
     other inspection failure also fails closed. The kernel releases flock
     ownership on process death; no stale-lock deletion exists. Re-entry inside
@@ -155,23 +181,12 @@ def host_phase_hold(role: str = "publication"):
     if _HOST_PHASE_HELD.get():
         yield False
         return
-    path = _host_phase_lock_path()
     try:
-        handle = open(path, "a+b")
+        handle = open(_host_phase_lock_path(), "a+b")
     except OSError as exc:
         raise SpoolCapacityError(f"Cannot inspect host phase lock: {exc}") from exc
     try:
-        if os.fstat(handle.fileno()).st_size == 0:
-            handle.write(b"0")
-            handle.flush()
-        if os.name == "nt":
-            import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            mode = fcntl.LOCK_EX if role == "measurement" else fcntl.LOCK_SH
-            fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
+        _lock_file(handle, exclusive=role == "measurement")
     except OSError as exc:
         busy = getattr(exc, "errno", None) in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK,
                                                errno.EDEADLK) or type(exc).__name__ == "BlockingIOError"
@@ -203,13 +218,7 @@ def host_phase_hold(role: str = "publication"):
 
     def _release_kernel_lock() -> None:
         try:
-            if os.name == "nt":
-                import msvcrt
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            _unlock_file(handle)
         finally:
             handle.close()
 
@@ -230,26 +239,14 @@ def _spool_write_lock(queue_dir: str):
     # this inode: the OS releases ownership after a process exits or crashes.
     os.makedirs(queue_dir, exist_ok=True)
     with open(os.path.join(queue_dir, "publication.lock"), "a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-            if os.fstat(handle.fileno()).st_size == 0:
-                handle.write(b"0")
-                handle.flush()
-            handle.seek(0)
-            acquire = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            release = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            acquire = lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            release = lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         try:
-            acquire()
-        except OSError as exc:
+            _lock_file(handle, exclusive=True)
+        except BlockingIOError as exc:
             raise SpoolCapacityError("Another publisher owns this queue; retry publication later") from exc
         try:
             yield
         finally:
-            release()
+            _unlock_file(handle)
 
 
 def _publication_bytes(queue_dir: str) -> int:

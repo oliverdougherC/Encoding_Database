@@ -7,6 +7,8 @@ from unittest import mock
 
 import pytest
 
+from _process_checks import assert_owned_process_stopped
+
 from client import ffmpeg, main, protocol, spool, runtime_lock
 from client.campaign import CampaignJournal, atomic_json, physical_source_id
 from client.network import SubmitError, check_compatibility, retry_after_seconds
@@ -349,7 +351,7 @@ def test_cancellation_stops_only_owned_process():
         with mock.patch.object(ffmpeg,'HardwareMonitor',return_value=monitor), mock.patch.object(ffmpeg.subprocess,'Popen',side_effect=launch):
             with pytest.raises(KeyboardInterrupt):
                 ffmpeg._run_monitored([sys.executable,'-c','import time;time.sleep(30)'],encoder_name='libx264',cancel_event=event)
-        assert len(owned) == 1 and owned[0].poll() is not None
+        assert_owned_process_stopped(owned)
     finally:
         timer.cancel()
         for process in owned:
@@ -431,7 +433,7 @@ def test_process_receipt_disk_failure_cancels_owned_encode(tmp_path):
         with mock.patch.object(ffmpeg, 'HardwareMonitor', return_value=monitor), mock.patch.object(ffmpeg.subprocess, 'Popen', side_effect=launch), mock.patch.object(campaign, 'atomic_json', side_effect=OSError('disk full')):
             with pytest.raises(OSError, match='disk full'):
                 ffmpeg._run_monitored([sys.executable, '-c', 'import time;time.sleep(30)'], encoder_name='libx264', checkpoint_path=str(tmp_path/'process.json'))
-        assert len(processes) == 1 and processes[0].poll() is not None
+        assert_owned_process_stopped(processes)
     finally:
         for process in processes:
             if process.poll() is None:

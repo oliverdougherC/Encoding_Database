@@ -1,5 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  poweredByHeader: false,
   headers: async () => [
     {
       source: "/(.*)",
@@ -10,7 +11,7 @@ const nextConfig = {
         { key: "Permissions-Policy", value: "geolocation=(), microphone=(), camera=()" },
         {
           key: "Content-Security-Policy",
-          value: "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+          value: "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         },
       ],
     },

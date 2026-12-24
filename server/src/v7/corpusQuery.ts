@@ -22,6 +22,16 @@ function containsPattern(value: string): string {
   return `%${value}%`;
 }
 
+const corpusSorts = {
+  cpuModel: '"cpuModel"', gpuModel: 'coalesce("gpuModel", \'\')', codec: '"encoderName"',
+  preset: 'coalesce("preset", \'default\')', fps: '"displayFps"', vmaf: '"displayVmaf"',
+  fileSizeBytes: 'round("displayFileSizeBytes"::numeric)', videoBitrateBps: '"displayVideoBitrateBps"', samples: 'accepted',
+};
+
+export function isCorpusSort(key: string): key is keyof typeof corpusSorts {
+  return Object.prototype.hasOwnProperty.call(corpusSorts, key);
+}
+
 /** All user values are SQL parameters; the only SQL identifiers below are fixed whitelists. */
 export function buildPublicCorpusPageSql(query: CorpusQuery, take: number, skip: number, contexts: readonly string[], id?: string) {
   const filters: Prisma.Sql[] = [];
@@ -43,12 +53,7 @@ export function buildPublicCorpusPageSql(query: CorpusQuery, take: number, skip:
   }
   if (id != null) filters.push(Prisma.sql`g.id = ${id}`);
   const filter = filters.length ? Prisma.sql`AND ${Prisma.join(filters, ' AND ')}` : Prisma.empty;
-  const sorts: Record<string, string> = {
-    cpuModel: '"cpuModel"', gpuModel: 'coalesce("gpuModel", \'\')', codec: '"encoderName"',
-    preset: 'coalesce("preset", \'default\')', fps: '"displayFps"', vmaf: '"displayVmaf"',
-    fileSizeBytes: 'round("displayFileSizeBytes"::numeric)', videoBitrateBps: '"displayVideoBitrateBps"', samples: 'accepted',
-  };
-  const sort = Prisma.raw(sorts[query.sort ?? ''] ?? '"createdAt"');
+  const sort = Prisma.raw(query.sort && isCorpusSort(query.sort) ? corpusSorts[query.sort] : '"createdAt"');
   const direction = Prisma.raw(query.dir === 'asc' ? 'ASC' : 'DESC');
   const pageSize = Math.max(1, Math.min(MAX_PUBLIC_CORPUS_PAGE_SIZE, Math.floor(take) || 25));
   const offset = Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(skip) || 0));
@@ -59,25 +64,35 @@ export function buildPublicCorpusPageSql(query: CorpusQuery, take: number, skip:
       JOIN "Environment" e ON e.id = g."environmentId"
       JOIN "Recipe" p ON p.id = g."recipeId"
       WHERE b.state = 'ACTIVE' ${filter}
+    ), score_values AS MATERIALIZED (
+      -- Extract the snapshot once; eligibility and display sorting reuse these
+      -- bounded values instead of repeatedly copying each result's JSON tree.
+      SELECT g.id AS "groupId", g.accepted, g."acceptedMembershipHash", d.id, d."createdAt", b."protocolVersion",
+        d."evidenceSummary"->'measurementGroupSnapshot' AS snapshot,
+        d."centerEncodeFps", d."centerVmafMean", d."centerVideoBitrateBps", d."centerFileSizeBytes"
+      FROM grouped g JOIN "DerivedResult" d ON d."benchmarkProtocolId" = g."benchmarkProtocolId"
+        AND d."workloadId" = g."workloadId" AND d."recipeId" = g."recipeId" AND d."environmentId" = g."environmentId"
+      JOIN "ScoreContext" c ON c.id = d."scoreContextId" JOIN "BenchmarkProtocol" b ON b.id = d."benchmarkProtocolId"
+      WHERE d.kind = 'WORKLOAD' AND d."invalidatedAt" IS NULL AND d."plTotal" IS NOT NULL
+        AND c."qualityModelId" = g."metricModelId" AND c."contextVersion" = ANY(${[...contexts]}::text[])
+    ), scores AS MATERIALIZED (
+      SELECT DISTINCT ON (d."groupId") d."groupId", d.id, (d.snapshot IS NOT NULL) AS "hasSnapshot",
+        d."centerEncodeFps", d."centerVmafMean", d."centerVideoBitrateBps", d."centerFileSizeBytes"
+      FROM score_values d
+      WHERE d."protocolVersion" <> '7.1' OR (d.snapshot->>'version' = ${MEASUREMENT_GROUP_STATE_VERSION}
+        AND (d.snapshot->>'rawAcceptedCount')::int = d.accepted
+        AND d.snapshot->>'rawAcceptedMembershipHash' = d."acceptedMembershipHash"
+        AND EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id)
+        AND NOT EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id AND dependency."invalidatedAt" IS NOT NULL))
+      ORDER BY d."groupId", d."createdAt" DESC, d.id DESC
     ), candidates AS MATERIALIZED (
       SELECT grouped.*, candidate.id AS "derivedId",
-        CASE WHEN candidate."evidenceSummary"->'measurementGroupSnapshot' IS NOT NULL THEN candidate."centerEncodeFps" ELSE grouped.fps END AS "displayFps",
-        CASE WHEN candidate."evidenceSummary"->'measurementGroupSnapshot' IS NOT NULL THEN candidate."centerVmafMean" ELSE grouped.vmaf END AS "displayVmaf",
-        CASE WHEN candidate."evidenceSummary"->'measurementGroupSnapshot' IS NOT NULL THEN candidate."centerVideoBitrateBps" ELSE grouped."videoBitrateBps" END AS "displayVideoBitrateBps",
-        CASE WHEN candidate."evidenceSummary"->'measurementGroupSnapshot' IS NOT NULL THEN candidate."centerFileSizeBytes" ELSE grouped."fileSizeBytes" END AS "displayFileSizeBytes"
-      FROM grouped LEFT JOIN LATERAL (
-        SELECT d.* FROM "DerivedResult" d JOIN "ScoreContext" c ON c.id = d."scoreContextId" JOIN "BenchmarkProtocol" b ON b.id = d."benchmarkProtocolId"
-        WHERE d.kind = 'WORKLOAD' AND d."invalidatedAt" IS NULL AND d."plTotal" IS NOT NULL
-          AND d."benchmarkProtocolId" = grouped."benchmarkProtocolId" AND d."workloadId" = grouped."workloadId" AND d."recipeId" = grouped."recipeId" AND d."environmentId" = grouped."environmentId"
-          AND c."qualityModelId" = grouped."metricModelId" AND c."contextVersion" = ANY(${[...contexts]}::text[])
-          AND (b."protocolVersion" <> '7.1' OR (d."evidenceSummary"->'measurementGroupSnapshot'->>'version' = ${MEASUREMENT_GROUP_STATE_VERSION}
-            AND (d."evidenceSummary"->'measurementGroupSnapshot'->>'rawAcceptedCount')::int = grouped.accepted
-            AND d."evidenceSummary"->'measurementGroupSnapshot'->>'rawAcceptedMembershipHash' = grouped."acceptedMembershipHash"
-            AND EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id)
-            AND NOT EXISTS (SELECT 1 FROM "DerivedResultGroupDependency" dependency WHERE dependency."derivedResultId" = d.id AND dependency."invalidatedAt" IS NOT NULL)))
-        ORDER BY d."createdAt" DESC, d.id DESC LIMIT 1
-      ) candidate ON true
-    ), page AS (
+        CASE WHEN candidate."hasSnapshot" THEN candidate."centerEncodeFps" ELSE grouped.fps END AS "displayFps",
+        CASE WHEN candidate."hasSnapshot" THEN candidate."centerVmafMean" ELSE grouped.vmaf END AS "displayVmaf",
+        CASE WHEN candidate."hasSnapshot" THEN candidate."centerVideoBitrateBps" ELSE grouped."videoBitrateBps" END AS "displayVideoBitrateBps",
+        CASE WHEN candidate."hasSnapshot" THEN candidate."centerFileSizeBytes" ELSE grouped."fileSizeBytes" END AS "displayFileSizeBytes"
+      FROM grouped LEFT JOIN scores candidate ON candidate."groupId" = grouped.id
+    ), page AS MATERIALIZED (
       SELECT * FROM candidates ORDER BY ${sort} ${direction} NULLS LAST, id ASC LIMIT ${pageSize} OFFSET ${offset}
     ), certificates AS MATERIALIZED (
       -- Fence expensive certificate evaluation against planner duplication into join filters.

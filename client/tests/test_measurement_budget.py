@@ -7,6 +7,8 @@ from unittest import mock
 
 import pytest
 
+from _process_checks import assert_owned_process_stopped
+
 from client import acknowledgments, campaign, ffmpeg, main, protocol, spool
 from client.campaign import atomic_json
 from client.hardware_monitor import HardwareMetrics
@@ -46,7 +48,7 @@ def test_deadline_and_gui_stop_close_cancel_owned_measurement_process(stage,reas
                     ffmpeg._run_monitored(command,encoder_name='libx264',cancel_event=cancel)
                 else:
                     campaign.run_measurement_process(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,check=True,timeout=60)
-        assert len(processes) == 1 and processes[0].poll() is not None
+        assert_owned_process_stopped(processes)
         campaign.check_measurement_budget()  # The allowance cannot leak into later uploads.
     finally:
         if timer: timer.cancel()

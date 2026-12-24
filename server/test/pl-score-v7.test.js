@@ -19,6 +19,15 @@ test('PL v7 refuses incomplete evidence and invalid contexts', () => {
   assert.equal(computePlScoreV7(input, { ...context, workloadReferenceBitrateBps: 0 }), null);
 });
 
+test('PL v7 scores valid zero-quality evidence instead of treating it as missing', () => {
+  const zeroTail = computePlScoreV7({ ...input, vmafP5: 0 }, context);
+  assert.ok(zeroTail && Number.isFinite(zeroTail.total));
+  assert.ok(zeroTail.total < computePlScoreV7(input, context).total);
+  const zeroQuality = computePlScoreV7({ ...input, vmafMean: 0, vmafP5: 0 }, context);
+  assert.equal(zeroQuality.total, 0);
+  assert.equal(computePlScoreV7({ ...input, vmafP5: -1 }, context), null);
+});
+
 test('reference contexts are explicit and versioned outside the candidate set', () => {
   const contexts = parseWorkloadReferenceContexts('{"sports-1080p":4000000}');
   assert.equal(contexts.get('sports-1080p'), 4_000_000);

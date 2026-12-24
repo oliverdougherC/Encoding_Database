@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { buildPublicCorpusRows, buildPublicCorpusWhere, sortPublicCorpusRows, buildPublicCorpusOrderBy } from '../dist/v7/corpus.js';
-import { isPublicCorpusBusyError, loadPublicCorpusPage, publicCorpusReadiness } from '../dist/v7/corpusQuery.js';
+import { buildPublicCorpusPageSql, isPublicCorpusBusyError, loadPublicCorpusPage, publicCorpusReadiness, refreshPublicCorpusGroups } from '../dist/v7/corpusQuery.js';
+import { measurementGroupStateHashSql, measurementGroupScopeForDerived } from '../dist/v7/measurementGroup.js';
 import { assertIsolatedCorpusDatabase, seedCorpusFixture, removeCorpusFixture, readSettledCorpus } from './fixtures/corpus-postgres.mjs';
 
 test('bounded query exhaustion reports recoverable capacity only', () => {
@@ -123,4 +124,72 @@ test('PostgreSQL corpus matches complete-history reference, bounds pages, and fo
     await removeCorpusFixture(db, prefix);
     await db.$disconnect();
   }
+});
+
+test('public page hashes equal individual v3 hashes for overlapping/empty groups, floats, NULL metrics and new reviews', { skip: !url }, async () => {
+  assertIsolatedCorpusDatabase(url);
+  const db = new PrismaClient({ datasources: { db: { url } } });
+  const prefix = `corpus-test-batch-${randomUUID()}`;
+  try {
+    const fixture = await seedCorpusFixture(db, prefix);
+    const context = await db.scoreContext.create({ data: { benchmarkProtocolId: fixture.protocol.id,
+      formulaVersion: '7.0', contextVersion: prefix, workloadId: prefix, qualityModelId: 'fixture-model', workloadReferenceBitrateBps: 1000, transformConstants: {} } });
+    const derived = [];
+    const selectedRuns = [];
+    for (const recipe of fixture.recipes.slice(0, 3)) {
+      const runs = await db.benchmarkRun.findMany({ where: { benchmarkProtocolId: fixture.protocol.id, recipeId: recipe.id, status: 'ACCEPTED' }, include: { qualityAnalyses: true } });
+      selectedRuns.push(...runs);
+      const result = await db.derivedResult.create({ data: { kind: 'WORKLOAD', scopeKey: prefix,
+        benchmarkProtocolId: fixture.protocol.id, workloadId: prefix, recipeId: recipe.id, environmentId: fixture.environment.id, scoreContextId: context.id,
+        aggregatorVersion: 'SYNTHETIC hash equivalence only', acceptedRunCount: runs.length, repetitionCount: runs.length, plTotal: 75,
+        centerEncodeFps: [10000, 1, 500][derived.length],
+        evidenceSummary: { measurementGroupSnapshot: { version: 'measurement-group-state/v3' } }, confidenceIntervals: {}, dispersion: {}, recomputationSpec: {},
+        members: { create: runs.map(run => ({ benchmarkRunId: run.id, qualityAnalysisId: run.qualityAnalyses[0].id })) } } });
+      derived.push(result);
+      if (derived.length < 3) await db.$executeRaw(Prisma.sql`INSERT INTO "DerivedResultGroupDependency" ("derivedResultId","physicalSourceId","campaignId","repetitionGroupId")
+        SELECT DISTINCT ${result.id}, "physicalSourceId","campaignId","repetitionGroupId" FROM "BenchmarkRun"
+        WHERE id = ANY(${runs.map(run => run.id)}::text[]) AND "physicalSourceId" IS NOT NULL`);
+    }
+    const target = selectedRuns[0];
+    await db.benchmarkRun.create({ data: { benchmarkProtocolId: fixture.protocol.id, testClipId: target.testClipId, workloadId: prefix,
+      recipeId: target.recipeId, environmentId: target.environmentId, payloadHash: `${prefix}-missing-analysis`,
+      physicalSourceId: target.physicalSourceId, campaignId: target.campaignId, repetitionGroupId: target.repetitionGroupId, status: 'PENDING' } });
+    await db.$executeRaw(Prisma.sql`INSERT INTO "DerivedResultGroupDependency" ("derivedResultId","physicalSourceId","campaignId","repetitionGroupId")
+      VALUES (${derived[1].id},${target.physicalSourceId},${target.campaignId},${target.repetitionGroupId}) ON CONFLICT DO NOTHING`);
+    async function checkHashes() {
+      // This synthetic legacy protocol isolates digest
+      // equivalence without claiming synthetic measurements qualify for PL.
+      await db.derivedResult.updateMany({ where: { scoreContextId: context.id }, data: { invalidatedAt: null } });
+      await db.$executeRaw(Prisma.sql`UPDATE "DerivedResultGroupDependency" SET "invalidatedAt" = NULL WHERE "derivedResultId" = ANY(${derived.map(row => row.id)}::text[])`);
+      while (await refreshPublicCorpusGroups(db)) {}
+      const [page] = await db.$queryRaw(buildPublicCorpusPageSql({ search: prefix, sort: 'fps' }, 100, 0, [prefix]));
+      assert.equal(page.groups[0].derivedId, derived[0].id, 'stored scored centers determine ordering before page selection');
+      const hashes = new Map();
+      for (const result of derived) {
+        const group = page.groups.find(row => row.derivedId === result.id);
+        assert.ok(group, 'all synthetic score targets remain visible to the raw certificate query');
+        const [individual] = await db.$queryRaw(Prisma.sql`SELECT ${measurementGroupStateHashSql(measurementGroupScopeForDerived(Prisma.sql`${result.id}`))} AS hash`);
+        assert.equal(group.groupStateHash, individual.hash, 'public verification must preserve exact ID ordering and every sibling value');
+        hashes.set(result.id, individual.hash);
+      }
+      return hashes;
+    }
+    const baseline = await checkHashes();
+    await db.benchmarkRun.update({ where: { id: target.id }, data: { encodeWallTimeMs: 1473.9108999999999,
+      preRunEnvironmentCheck: { nested: { value: 0.00000001, missing: null, text: 'line\nUnicode café' } } } });
+    await db.qualityAnalysis.update({ where: { id: target.qualityAnalyses[0].id }, data: { vmafMean: null, vmafP5: 0.00000001 } });
+    const changed = await checkHashes();
+    assert.notEqual(changed.get(derived[0].id), baseline.get(derived[0].id));
+    assert.notEqual(changed.get(derived[1].id), baseline.get(derived[1].id), 'shared source mutation must affect both result digests');
+    const analysis = await db.qualityAnalysis.findUniqueOrThrow({ where: { id: target.qualityAnalyses[0].id }, include: { artifact: true } });
+    await db.evidenceReview.create({ data: { analysisId: analysis.id, benchmarkRunId: target.id, artifactId: analysis.artifact.id,
+      artifactSha256: analysis.artifact.sha256, metricModelId: analysis.metricModelId, analysisWorkerVersion: analysis.analysisWorkerVersion,
+      reviewerId: 'SYNTHETIC hash regression', rationale: 'Synthetic row digest verification, not human calibration approval', evidenceLinks: [], decision: 'REVOKE' } });
+    const reviewed = await checkHashes();
+    assert.notEqual(reviewed.get(derived[0].id), changed.get(derived[0].id));
+    await db.qualityAnalysis.create({ data: { benchmarkRunId: target.id, artifactId: analysis.artifactId, status: 'SUSPECT',
+      metricModelId: analysis.metricModelId, analysisWorkerVersion: 'authoritative-analysis/hash-regression', analysisProvenance: {}, createdAt: new Date(Date.now() + 1000) } });
+    const replaced = await checkHashes();
+    assert.notEqual(replaced.get(derived[0].id), reviewed.get(derived[0].id), 'latest analysis selection must remain part of the exact state digest');
+  } finally { await removeCorpusFixture(db, prefix); await db.$disconnect(); }
 });

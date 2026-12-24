@@ -519,9 +519,9 @@ export function parseXpsnrReport(report: string | null | undefined, ffmpegVersio
   return parseAverageMetricValue(
     report,
     [
-      /xpsnr(?:\s+[^:\n]*)?\s+average[:=]\s*([0-9]+(?:\.[0-9]+)?)/i,
-      /average[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*dB/i,
-      /XPSNR\s+y:\s*[0-9]+(?:\.[0-9]+)?\s+u:\s*[0-9]+(?:\.[0-9]+)?\s+v:\s*[0-9]+(?:\.[0-9]+)?\s+\(minimum:\s*([0-9]+(?:\.[0-9]+)?)\)/i,
+      /xpsnr(?:\s+[^:\n]*)?\s+average[:=]\s*([0-9]+(?:\.[0-9]+)?|inf)/i,
+      /average[:=]\s*([0-9]+(?:\.[0-9]+)?|inf)\s*dB/i,
+      /XPSNR\s+y:\s*(?:[0-9]+(?:\.[0-9]+)?|inf)\s+u:\s*(?:[0-9]+(?:\.[0-9]+)?|inf)\s+v:\s*(?:[0-9]+(?:\.[0-9]+)?|inf)\s+\(minimum:\s*([0-9]+(?:\.[0-9]+)?|inf)\)/i,
     ],
     XPSNR_PARSER_ID,
     'xpsnr',

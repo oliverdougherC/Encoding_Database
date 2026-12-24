@@ -18,7 +18,7 @@
   "type": "module",
   "dependencies": {
     "@prisma/client": "^6.16.3",
-    "compression": "^1.7.4",
+    "compression": "1.8.2",
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
     "express": "5.2.1",
@@ -40,7 +40,8 @@
   },
   "overrides": {
     "@prisma/config": {
-      "deepmerge-ts": "8.0.0"
+      "deepmerge-ts": "8.0.0",
+      "effect": "3.22.6"
     }
   }
 }

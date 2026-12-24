@@ -140,8 +140,8 @@ describe("Home page", () => {
   it("renders corpus counts and withheld scoring copy from the API payload", async () => {
     render(await Home({ searchParams: Promise.resolve({}) }));
 
-    expect(screen.getByText("Community benchmark corpus")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1, name: "Video codec database & encoding benchmarks." })).toBeInTheDocument();
+
+    expect(screen.getByRole("heading", { level: 1, name: "Video encoding benchmarks" })).toBeInTheDocument();
     expect(screen.getByText("table-count:7")).toBeInTheDocument();
     expect(screen.getByText(/hevc_videotoolbox/)).toBeInTheDocument();
     expect(screen.getAllByText(/PL unavailable/i).length).toBeGreaterThan(0);
@@ -154,7 +154,9 @@ describe("corpus disposition totals", () => {
     const baseline = await fetchWorkbenchPage({ page: 1, cpu: "", gpu: "", search: "", preset: "", sort: "", dir: "desc", encoderType: "" });
     vi.mocked(fetchWorkbenchPage).mockResolvedValueOnce({ totalCount: 100, rows: [{ ...baseline.rows[0], sampleCounts: { ...baseline.rows[0].sampleCounts, accepted, suspect } }] });
     render(await Home({}));
-    expect(document.body).toHaveTextContent(`${accepted} accepted · ${suspect} suspect runs on this page`);
+    expect(screen.getByText("Runs on this page")).toBeInTheDocument();
+    expect(screen.getByText(`${accepted} accepted`)).toBeInTheDocument();
+    expect(screen.getByText(`${suspect} suspect`)).toBeInTheDocument();
   });
 });
 

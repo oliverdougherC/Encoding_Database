@@ -71,7 +71,7 @@ def test_monitored_encode_on_windows_allocates_no_console_and_keeps_ownership_se
     assert metrics.encode_end_monotonic_ns >= metrics.encode_start_monotonic_ns
 
 
-def test_posix_monitored_launch_carries_no_creationflags_and_keeps_group_and_pipes():
+def test_native_monitored_launch_preserves_platform_ownership_and_pipes():
     captured = {}
     real = subprocess.Popen
 
@@ -85,8 +85,11 @@ def test_posix_monitored_launch_carries_no_creationflags_and_keeps_group_and_pip
             mock.patch.object(ffmpeg.subprocess, "Popen", spy):
         stdout, stderr, returncode, elapsed, metrics = ffmpeg._run_monitored(command, encoder_name="libx264")
     assert returncode == 0 and stdout.strip() == "frame=24"
-    assert "creationflags" not in captured                        # POSIX spawn is exactly the old call
-    assert captured.get("start_new_session") is True              # kill-group ownership retained
+    assert captured["start_new_session"] is (os.name != "nt")
+    if os.name == "nt":
+        assert captured["creationflags"] == subprocess.CREATE_NO_WINDOW
+    else:
+        assert "creationflags" not in captured
 
 
 def test_measurement_wrapper_policy_applies_to_direct_run_and_budgeted_popen_paths():
@@ -133,7 +136,7 @@ def test_measurement_wrapper_policy_applies_to_direct_run_and_budgeted_popen_pat
                 assert "start_new_session" not in seen              # direct run path: POSIX call unchanged
 
 
-def test_measurement_wrapper_posix_path_still_sets_process_group_ownership():
+def test_measurement_wrapper_preserves_native_process_group_ownership():
     seen = {}
 
     class Process:
@@ -154,8 +157,11 @@ def test_measurement_wrapper_posix_path_still_sets_process_group_ownership():
     with mock.patch.object(campaign.subprocess, "Popen", Process):
         with MeasurementBudget(minutes=1).activate():
             campaign.run_measurement_process(["ffprobe"], stdout=subprocess.PIPE)
-    assert seen.get("start_new_session") is True
-    assert "creationflags" not in seen
+    assert seen["start_new_session"] is (os.name != "nt")
+    if os.name == "nt":
+        assert seen["creationflags"] == subprocess.CREATE_NO_WINDOW
+    else:
+        assert "creationflags" not in seen
 
 
 def test_owned_process_termination_taskkill_is_windowless_and_still_reaps():

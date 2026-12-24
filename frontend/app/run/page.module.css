@@ -35,3 +35,9 @@
 
 .summary { min-height:58px; color:var(--muted); font-size:13px; line-height:1.55; }.platformDetails { margin-top:auto; border-top:1px solid var(--border); padding-top:12px; }.platformDetails summary { color:var(--muted); font-size:12px; padding:3px 0; }.platformDetails>div { display:grid; gap:10px; padding-top:12px; }.howto { padding-top:24px; gap:24px; }.steps { font-size:13px; line-height:1.6; }.beforeRun { max-width:none; border:0; padding:0; background:transparent; }.disclosure { box-shadow:none; }.callout { max-width:none; line-height:1.6; }
 @media(max-width:600px) { .summary { min-height:0; }.card { padding:20px; }.howto { grid-template-columns:1fr 1fr; gap:22px 16px; } }
+.card h2 { display:flex; gap:10px; align-items:center; font-size:17px; letter-spacing:-.02em; }
+.card h2 svg { color:var(--accent); flex-shrink:0; }
+.card > :global(.btn) { min-height:44px; }
+.steps { font-size:13px; line-height:1.55; }
+.steps li::marker { font-weight:650; color:var(--accent); }
+.callout { max-width:none; font-size:13px; }

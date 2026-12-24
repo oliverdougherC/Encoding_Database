@@ -15,6 +15,7 @@ export async function proxyOrMock<T>(
   if (internal) {
     try {
       const res = await fetch(`${internal}${upstreamPath}${search}`, {
+        redirect: "error",
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {
@@ -47,7 +48,7 @@ export async function proxyOrMock<T>(
     return mock instanceof NextResponse ? mock : NextResponse.json(mock);
   }
   return NextResponse.json(
-    { error: "INTERNAL_API_BASE_URL is not configured and ENABLE_QUERY_MOCK is disabled" },
+    { error: "Benchmark service unavailable" },
     { status: 503 },
   );
 }

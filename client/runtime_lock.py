@@ -319,8 +319,8 @@ def build_runtime_lock_payload(
         required_filters=required_filters,
         required_encoders=required_encoders,
     )
-    identity["ffmpeg"]["relativePath"] = os.path.join("bin", selected_platform, os.path.basename(resolved_ffmpeg))
-    identity["ffprobe"]["relativePath"] = os.path.join("bin", selected_platform, os.path.basename(resolved_ffprobe))
+    identity["ffmpeg"]["relativePath"] = "/".join(("bin", selected_platform, os.path.basename(resolved_ffmpeg)))
+    identity["ffprobe"]["relativePath"] = "/".join(("bin", selected_platform, os.path.basename(resolved_ffprobe)))
     return {
         "schemaVersion": RUNTIME_LOCK_SCHEMA_VERSION,
         "runtimeId": "encodingdb-ffmpeg-runtime",

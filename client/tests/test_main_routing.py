@@ -67,9 +67,11 @@ class MainRoutingTests(unittest.TestCase):
         ])
 
     def test_sweep_run_binds_plan_metadata_and_probe_filtered_encoders(self) -> None:
+        queue = tempfile.TemporaryDirectory()
+        self.addCleanup(queue.cleanup)
         base_args = client_main.argparse.Namespace(
             base_url="https://example.invalid", api_key="", no_submit=True, submit=False, crf=24,
-            retries=3, queue_dir="unused", menu=False, batch_size=0, use_token=False,
+            retries=3, queue_dir=queue.name, menu=False, batch_size=0, use_token=False,
             max_duration_minutes=60, max_attempts=100000, max_storage_mb=2048,
         )
         captured = {}
@@ -810,9 +812,11 @@ class MainRoutingTests(unittest.TestCase):
 
 class GuidedFlowTests(unittest.TestCase):
     def args(self, **changes):
+        queue = tempfile.TemporaryDirectory()
+        self.addCleanup(queue.cleanup)
         values = dict(
             base_url="https://example.invalid", api_key="", no_submit=False, submit=False, crf=24,
-            retries=3, queue_dir="unused", menu=False, batch_size=0, use_token=False,
+            retries=3, queue_dir=queue.name, menu=False, batch_size=0, use_token=False,
             target_bitrate_kbps=None, max_duration_minutes=60, max_attempts=100,
             max_storage_mb=2048, pause_on_exit=False,
         )
@@ -1091,10 +1095,10 @@ class GuidedFlowTests(unittest.TestCase):
         self.assertEqual(called, [], "cancelled preparation must not start encoding")
 
     def test_active_collection_refuses_second_collector(self) -> None:
-        import fcntl
+        from client.spool import _lock_file
         with tempfile.TemporaryDirectory() as queue_dir:
             with open(os.path.join(queue_dir, "measurement.lock"), "a+b") as held:
-                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_file(held, exclusive=True)
                 self.assertIsNotNone(client_main.active_collection(queue_dir))
                 events = []
                 rc = client_main.run_benchmark_batch(
@@ -1121,10 +1125,10 @@ class GuidedFlowTests(unittest.TestCase):
         self.assertTrue(screens[0].get("recovery"), "a failed run must tell the operator how to continue")
 
     def test_sweep_entry_refuses_before_any_expensive_work(self) -> None:
-        import fcntl
+        from client.spool import _lock_file
         with tempfile.TemporaryDirectory() as queue_dir:
             with open(os.path.join(queue_dir, "measurement.lock"), "a+b") as held:
-                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_file(held, exclusive=True)
                 events = []
                 rc = client_main.run_sweep_mode(
                     mode="small", base_args=self.args(queue_dir=queue_dir),

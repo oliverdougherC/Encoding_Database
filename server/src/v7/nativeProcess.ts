@@ -56,7 +56,21 @@ export async function runNativeProcess(command: string, args: readonly string[],
   const executable = command === 'ffmpeg' || command === 'ffprobe' ? (await installedMediaTool(command)).path : command;
   if (signal?.aborted) throw new Error('Native process cancelled');
   return await new Promise((resolve, reject) => {
-    const nativeArgs = command === 'ffmpeg' && !args.includes('-version') ? ['-nostdin', '-filter_threads', '1', '-filter_complex_threads', '1', ...args.flatMap(arg => arg === '-i' ? ['-threads', '1', arg] : [arg])] : command === 'ffprobe' ? ['-threads', '1', ...args] : [...args];
+    // Probe discovery can decode before recipe validation. Restrict decoder
+    // selection as well as containers: MOV/Matroska can carry unrelated codecs.
+    // FFV1 is the packaged reference format; raw/wrapped frames serve lavfi.
+    const inputBoundary = [
+      '-protocol_whitelist', 'file,pipe', '-format_whitelist', 'mov,matroska,webm,lavfi',
+      '-codec_whitelist', 'h264,hevc,av1,libdav1d,libaom-av1,vp9,libvpx-vp9,mpeg4,ffv1,rawvideo,wrapped_avframe',
+      // The frozen suite is 1920x1080. Leave codec-padding headroom while
+      // bounding dimensions before a probe can allocate oversized frame buffers.
+      '-max_pixels', String(2048 * 2048),
+    ];
+    const nativeArgs = command === 'ffmpeg' && !args.includes('-version')
+      ? ['-nostdin', '-filter_threads', '1', '-filter_complex_threads', '1', ...args.flatMap(arg => arg === '-i' ? ['-threads', '1', ...inputBoundary, arg] : [arg])]
+      : command === 'ffprobe' && !args.includes('-version')
+        ? ['-threads', '1', ...inputBoundary, ...args]
+        : [...args];
     const child = spawn(executable, nativeArgs, { detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let size = 0, failure: Error | null = null;

@@ -3,12 +3,12 @@
 # Keep the JavaScript and media runtimes pinned independently. The media image is
 # multi-architecture and is the production contract for the authoritative v7
 # analyzer: its FFmpeg build includes both libvmaf and XPSNR.
-FROM node:20-bookworm@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5 AS node-runtime
+FROM node:24.22.0-bookworm@sha256:14078204b6bb268c107ceff6d3c43f45a888105e5c2b18b14c32b3409d93a1b0 AS node-runtime
 
-# The upstream media image enables libvmaf, but its release library predates the
-# Speed-chroma extractor required by the frozen v1.0.16 3D/no-harm model. Build
-# a checksum-pinned VMAF commit containing that extractor and replace only the
-# ABI-compatible libvmaf shared library in the runtime.
+# Freeze libvmaf independently of the maintained media image so upstream library
+# updates cannot change canonical quality measurements. Build the checksum-pinned
+# 3.2.0 release with the frozen model's Speed-chroma extractor and replace only
+# the ABI-compatible libvmaf shared library in the runtime.
 FROM ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5616c189cf7e38db7e82f5c538ea AS vmaf-builder
 ARG VMAF_VERSION=3.2.0
 ARG VMAF_SOURCE_SHA256=a28f93f3b4fa65601be324587072e32a6a704a304ba7b1aec9b70b3f709bc1dc
@@ -52,7 +52,7 @@ RUN npm run build
 RUN npm prune --omit=dev --no-audit --no-fund
 
 # --- Runtime ---
-FROM linuxserver/ffmpeg:7.1.1@sha256:aea59a11c54291ac456bb2d67000445e5a8994f70bc3d96cdc29f022fbbf89fb AS runtime
+FROM linuxserver/ffmpeg:9.0.2-cli-ls86@sha256:742e17516dd4d7b76b939d774bd08f0f6b7cab8bce1c014b95ab2fb992fd0a1f AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 

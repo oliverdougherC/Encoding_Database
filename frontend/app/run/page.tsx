@@ -1,3 +1,4 @@
+import { Download, Laptop, Monitor, Terminal } from "lucide-react";
 import { pageMetadata } from "../lib/seo";
 import styles from "./page.module.css";
 import { cliTag, downloadModel, historicalTag, projectTag, repoReleases, supersededAssets, supersededTag } from "./releaseAssets";
@@ -13,7 +14,7 @@ const platformSummary: Record<string, string> = {
 };
 const platformNotes: Record<string, string[]> = {
   "EncodingDB-macOS-arm64.dmg": ["Open the disk image and drag EncodingDB to Applications.", "Open EncodingDB from Applications; it launches the guided menu in Terminal.", "First launch blocked by macOS? Use the first-launch help under build details below."],
-  "encodingdb-client-windows.exe": ["Run the downloaded file.", "Windows warns because the build is unsigned; verify the SHA-256 below before continuing.", "Choose a sweep size in the window and press Start."],
+  "encodingdb-client-windows.exe": ["Check the SHA-256 below before opening the unsigned app.", "Run the verified file. Windows may show a SmartScreen warning.", "Choose a sweep size in the window and press Start."],
   "encodingdb-client-linux.tar.gz": ["Unpack the archive anywhere you can write.", "Open a terminal in the extracted folder and run ./start.sh.", "The guided Terminal menu asks for a sweep size, then runs."],
 };
 
@@ -24,21 +25,21 @@ export default function RunPage() {
   const cliBase = `${repoReleases}/download/${cliTag}`;
   return <div className={`page ${styles.page}`}>
     <header className={styles.header}>
-      <p className={styles.kicker}>Contribute results</p>
-      <h1>Contribute your results.</h1>
+      <p className={styles.kicker}>Benchmark client</p>
+      <h1>Run a benchmark</h1>
       <p>Choose your platform. The client detects available encoders, guides your benchmark, and retries interrupted uploads.</p>
     </header>
 
     {downloads.published
-      ? <p className={styles.callout}><strong>Version {projectTag} is published.</strong> Packaged clients for protocol 7.1. Check system requirements below.</p>
+      ? <p className={styles.callout}><strong>Version {projectTag} is published.</strong> Protocol 7.1 · Verify the SHA-256 checksum before opening any download.</p>
       : <p className={styles.callout}><strong>Downloads are temporarily unavailable on this site.</strong> Version {projectTag} is selected, but its download configuration has not been enabled.</p>}
 
     <section className={styles.platforms} aria-label="Primary downloads">
       {downloads.items.map((asset) => <article key={asset.file} className={styles.card}>
-        <h2>{asset.label}</h2>
+        <h2>{asset.file.endsWith(".dmg") ? <Laptop /> : asset.file.endsWith(".exe") ? <Monitor /> : <Terminal />} {asset.label}</h2>
         <p className={styles.summary}>{platformSummary[asset.file]}</p>
         {asset.href
-          ? <a className="btn btn-primary" href={asset.href}>Download for {asset.label}</a>
+          ? <a className="btn btn-primary" href={asset.href}><Download size={16} aria-hidden="true" />Download for {asset.label}</a>
           : <span className="btn" aria-disabled="true" title="Downloads not enabled">Download unavailable</span>}
 
         <ol className={styles.steps}>{(platformNotes[asset.file] ?? []).map((line) => <li key={line}>{line}</li>)}</ol>

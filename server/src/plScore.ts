@@ -30,12 +30,13 @@ export type PlScoreV7Result = {
 
 const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(max, value));
 const positive = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const nonnegative = (value: number | null | undefined): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
 export function computePlScoreV7(input: PlScoreV7Input, context: PlScoreV7Context): PlScoreV7Result | null {
   const qualityExponent = context.qualityExponent ?? 2.4;
   const speedCurveRate = context.speedCurveRate ?? 1.2;
   const speedSaturationRealtime = context.speedSaturationRealtime ?? 4;
-  if (!positive(input.vmafMean) || !positive(input.vmafP5) || !positive(input.videoBitrateBps)
+  if (!nonnegative(input.vmafMean) || !nonnegative(input.vmafP5) || !positive(input.videoBitrateBps)
     || !positive(input.encodeFps) || !positive(input.sourceFps) || !positive(context.workloadReferenceBitrateBps)
     || !positive(qualityExponent) || !positive(speedCurveRate) || !positive(speedSaturationRealtime)) return null;
 

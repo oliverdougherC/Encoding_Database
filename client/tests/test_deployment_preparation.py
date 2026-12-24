@@ -1,5 +1,8 @@
 """Safety boundaries for the real clean-deployment acceptance harness."""
 import copy
+import os
+import tempfile
+from _shell_tools import bash_path, install_python3
 from pathlib import Path
 import subprocess
 import unittest
@@ -94,7 +97,7 @@ class DeploymentIsolationTests(unittest.TestCase):
 
     def test_production_smoke_requires_current_corpus_page_and_rejects_error_pages(self):
         class Handler(BaseHTTPRequestHandler):
-            homepage = '<html><title>Video Codec Database &amp; Encoding Benchmarks | EncodingDB</title><h1>Compare encoding performance</h1></html>'
+            homepage = '<html><title>Video Codec Database &amp; Encoding Benchmarks | EncodingDB</title><h1>Video encoding benchmarks</h1></html>'
 
             def do_GET(self):
                 if self.path == '/':
@@ -114,15 +117,19 @@ class DeploymentIsolationTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        with tempfile.TemporaryDirectory() as tools, ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            env = os.environ.copy()
+            if os.name == 'nt':
+                install_python3(Path(tools))
+                env['PATH'] = tools + os.pathsep + env['PATH']
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             url = f'http://127.0.0.1:{server.server_port}'
             try:
-                for homepage, expected in ((Handler.homepage, 0), ('<title>Video Codec Database &amp; Encoding Benchmarks | EncodingDB</title><p>Application error</p>', 1), ('<title>Other site</title><h1>Compare encoding performance</h1>', 1)):
+                for homepage, expected in ((Handler.homepage, 0), ('<title>Video Codec Database &amp; Encoding Benchmarks | EncodingDB</title><p>Application error</p>', 1), ('<title>Other site</title><h1>Video encoding benchmarks</h1>', 1)):
                     with self.subTest(homepage=homepage):
                         Handler.homepage = homepage
-                        result = subprocess.run(['bash', str(ROOT / 'scripts/production_smoke.sh'), '--api-base-url', url, '--app-url', url], capture_output=True, text=True)
+                        result = subprocess.run([bash_path(), (ROOT / 'scripts/production_smoke.sh').as_posix(), '--api-base-url', url, '--app-url', url], env=env, capture_output=True, text=True)
                         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             finally:
                 server.shutdown()
