@@ -43,7 +43,7 @@ export default function RunPage() {
           : <span className="btn" aria-disabled="true" title="Downloads not enabled">Download unavailable</span>}
 
         <ol className={styles.steps}>{(platformNotes[asset.file] ?? []).map((line) => <li key={line}>{line}</li>)}</ol>
-        <details className={styles.platformDetails}><summary>Compatibility &amp; checksum</summary><div><p className={styles.support}>{asset.support}</p><p className={styles.fileName}><code>{asset.file}</code></p><p className={styles.sha}>{asset.sha256 ? <>SHA-256 <code>{asset.sha256}</code></> : "SHA-256 published with the release."}</p></div></details>
+        <details className={styles.platformDetails}><summary>Compatibility &amp; checksum</summary><div><p className={styles.support}>{asset.support}</p><p className={styles.fileName}><code>{asset.file}</code>{asset.byteSize && <> · {asset.byteSize.toLocaleString("en-US")} bytes</>}</p><p className={styles.sha}>{asset.sha256 ? <>SHA-256 <code>{asset.sha256}</code></> : "SHA-256 published with the release."}</p></div></details>
       </article>)}
     </section>
 
@@ -67,13 +67,14 @@ export default function RunPage() {
       <summary>Build details, checksums, signing, and older releases</summary>
       <div className={styles.disclosureBody}>
         <h3>{projectTag} signing and support</h3>
-        <p>Per the current build chain: the macOS app is ad-hoc signed (not Developer ID, not notarized) on native arm64 and requires macOS 27 or later; the Windows executable carries no Authenticode signature; the Linux build is unsigned. Encoders were exercised per platform where shown — VideoToolbox on the Apple Silicon Mac, NVIDIA NVENC plus software encoders on the Windows and Linux hosts; Intel macOS, Intel QSV, and AMD AMF remain unproven. {downloads.published
+        <p>The macOS app uses an ad-hoc signature and requires Apple Silicon with macOS 27 or later. It has no Developer ID signature or notarization. The Windows and Linux downloads are unsigned. The release checks exercised software encoding. Hardware encoder support depends on your GPU and drivers. {downloads.published
           ? <a href={`${repoReleases}/tag/${projectTag}`}>Release notes, checksums, and build evidence ({projectTag})</a>
           : <>Release notes and evidence will appear under tag <code>{projectTag}</code> once the release is published; this page does not link an unpublished tag.</>}</p>
 
         <h3>First-launch help</h3>
         <p>macOS: the app is ad-hoc signed and not notarized, so the first open may be blocked. If you trust this source, open System Settings → Privacy &amp; Security and choose “Open Anyway” — see <a href="https://support.apple.com/en-us/102445" target="_blank" rel="noreferrer">Apple’s instructions for opening a blocked app</a>. Nothing here asks you to disable Gatekeeper or clear the quarantine flag.</p>
-        <p>Windows: SmartScreen warns because the executable is unsigned. Verify the SHA-256 above first, and continue only if you trust the source; the page gives no bypass tool or automation.</p>
+        <p>Windows SmartScreen may warn about the unsigned app. Verify the SHA-256 above and open the file only if you trust the source.</p>
+        <p>If Windows reports “Could not create temporary directory”, check that your account can create folders in <code>%TEMP%</code> and that the drive has free space. See the release notes for a temporary folder option that applies to one launch.</p>
 
         <h3>Superseded packaged builds ({supersededTag})</h3>
         <p>Earlier published builds are retained for rollback and verification; use current packages for contribution.</p>

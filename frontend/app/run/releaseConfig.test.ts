@@ -52,28 +52,25 @@ describe("release configuration consistency", () => {
   });
 });
 
-// Pinned to the independently re-downloaded public rc.10 manifest, not CI filenames alone.
-describe("public rc.10 asset stamp", () => {
-  it("matches the published filenames, SHA-256 and byte lengths for the three primary downloads", () => {
-    expect(projectTag).toBe("1.3.0-rc.10");
-    expect(primaryAssets.map(({file, sha256, byteSize}) => ({file, sha256, byteSize})).sort((a,b) => a.file.localeCompare(b.file))).toEqual([
-    {
-        "file": "encodingdb-client-linux.tar.gz",
-        "sha256": "a774c16250ffd84b545a304e35c25be856fd3ef219d522d0f85cfd8be04b8777",
-        "byteSize": 201072452
-    },
-    {
-        "file": "encodingdb-client-windows.exe",
-        "sha256": "55f9c0ad6f874023395a0b9b7e99c90f30a0dc22fecab20268e336d52c2efc47",
-        "byteSize": 182728034
-    },
-    {
-        "file": "EncodingDB-macOS-arm64.dmg",
-        "sha256": "90dc77afbb208a0312595b63df76f9b647cb7110991ef8a9e5c46291ccb6f34c",
-        "byteSize": 129845535
-    }
-].sort((a,b) => a.file.localeCompare(b.file)));
+describe("published download identities", () => {
+  it("matches the independently verified rc.11 downloads", () => {
+    const receipt = JSON.parse(readFileSync(resolve(process.cwd(),
+      "../docs/collection-readiness/release-20261224/publication.json"), "utf8"));
+    expect(receipt.projectVersion).toBe("1.3.0-rc.11");
+    expect(projectTag).toBe(receipt.projectVersion);
+    const model = downloadModel({ [downloadBaseEnvVar]: `${repoReleases}/download/${projectTag}` });
+    expect(model.items).toHaveLength(3);
+    expect(receipt.downloads).toHaveLength(3);
+    expect(model.items.map(({ file, sha256, byteSize, href }) => ({ file, sha256, byteSize, url: href })))
+      .toEqual(expect.arrayContaining(receipt.downloads));
   });
+
+  it("keeps the primary links disabled with the previous release configuration", () => {
+    const model = downloadModel({ [downloadBaseEnvVar]: `${repoReleases}/download/1.3.0-rc.10` });
+    expect(model.published).toBe(false);
+    expect(model.items.every(item => item.href === null)).toBe(true);
+  });
+
   it("preserves actual rc.5 rollback identities without claiming they are current bytes", () => {
     expect(supersededTag).toBe("1.3.0-rc.5");
     expect(supersededAssets.find(asset => asset.file === "EncodingDB-macOS-arm64.dmg")?.sha256).toBe("cc6c6503293c8f01b223e1fac9a5da56888352d39c5e777cf90d23acec8aa8c6");

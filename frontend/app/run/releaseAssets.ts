@@ -1,8 +1,8 @@
-// Public rc.10 packages built from daa3e8e99e17e4cf99fb9440a90f96cbc25bdb2f.
-// Anonymous public re-downloads verified the three primary download hashes and sizes on 2026-10-05.
+// Public 1.3.0-rc.11 packages built from 562eae8b6e486aecd83c2d9e98830a05763e222b.
+// See docs/collection-readiness/release-20261224/publication.json for public download verification.
 // COLLECTION_DOWNLOAD_BASE must still name the exact current release tag.
 
-export const projectTag = "1.3.0-rc.10";
+export const projectTag = "1.3.0-rc.11";
 export const supersededTag = "1.3.0-rc.5";
 export const cliTag = "1.3.0-rc.1";
 export const historicalTag = "1.2.0";
@@ -30,23 +30,23 @@ export const primaryAssets: ReleaseAsset[] = [
   {
     file: "EncodingDB-macOS-arm64.dmg",
     label: "macOS (Apple Silicon)",
-    sha256: "90dc77afbb208a0312595b63df76f9b647cb7110991ef8a9e5c46291ccb6f34c",
-    byteSize: 129845535,
-    support: "Double-clickable app inside a disk image; opens the guided menu in Terminal. Ad-hoc signed (not Developer ID, not notarized), so the first launch may need “Open Anyway” in System Settings → Privacy & Security (see first-launch help below). Native arm64; the embedded runtime requires macOS 27 or later; Intel Macs remain unverified.",
+    sha256: "58615c5e89fc08d8d2577dc6273b600ffece3b9e2a446ffe4cb2b8f56873faa2",
+    byteSize: 129846097,
+    support: "Requires Apple Silicon and macOS 27 or later. The app opens in Terminal. It uses an ad-hoc signature and has no Apple notarization. See the first-launch guidance below.",
   },
   {
     file: "encodingdb-client-windows.exe",
     label: "Windows (GUI)",
-    sha256: "55f9c0ad6f874023395a0b9b7e99c90f30a0dc22fecab20268e336d52c2efc47",
-    byteSize: 182728034,
-    support: "Tested on Windows 11 x86-64; other Windows versions are unverified. No Authenticode signature, so SmartScreen may warn at first launch. The window exposes the same Small/Medium/Large/Full sweeps as the guided interface and recovers automatically from a cache folder protected against the current user.",
+    sha256: "c4d66052c0a27bbd154b3294aa12c0b979a1b49da2f0e6a0c07c4223da3ef358",
+    byteSize: 182751196,
+    support: "For Windows 11 x86-64. The GUI was tested on a hosted Windows runner. The executable is unsigned, so SmartScreen may warn on first launch. See the first-launch guidance below for temporary folder errors.",
   },
   {
     file: "encodingdb-client-linux.tar.gz",
     label: "Linux (x86-64)",
-    sha256: "a774c16250ffd84b545a304e35c25be856fd3ef219d522d0f85cfd8be04b8777",
-    byteSize: 201072452,
-    support: "Tested on Ubuntu 24.04 x86-64; other Linux distributions are unverified. Unsigned archive; unpack it and run the launcher inside. Same guided flow; includes the command-line entry point for scripts.",
+    sha256: "d5a79aec43b5160a2bac605f43fc57169b54f21794da12ca67150c3434420b14",
+    byteSize: 201134737,
+    support: "Tested on Ubuntu 24.04 x86-64. Other distributions are unverified. This unsigned archive includes the guided launcher and a command-line entry point for scripts.",
   },
 ];
 

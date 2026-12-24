@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "562eae8b6e486aecd83c2d9e98830a05763e222b",
+  "projectVersion": "1.3.0-rc.11",
+  "clientVersion": "client/0.3.9",
+  "protocolVersion": "7.1",
+  "minimumClientVersion": "client/0.3.0",
+  "suiteVersion": "encodingdb-test-suite-v1",
+  "suiteManifestVersion": 2,
+  "suiteFingerprint": "d40bff563dead0e78003af90b2626003bd80afcc12220ab86bc6d4a4b8c83b6e",
+  "releaseUrl": "https://github.com/oliverdougherC/Encoding_Database/releases/tag/1.3.0-rc.11",
+  "prerelease": true,
+  "ciUrl": "https://github.com/oliverdougherC/Encoding_Database/actions/runs/51540845581",
+  "verifiedAt": "2026-12-24T08:39:08+00:00",
+  "downloads": [
+    {
+      "file": "EncodingDB-macOS-arm64.dmg",
+      "sha256": "58615c5e89fc08d8d2577dc6273b600ffece3b9e2a446ffe4cb2b8f56873faa2",
+      "byteSize": 129846097,
+      "url": "https://github.com/oliverdougherC/Encoding_Database/releases/download/1.3.0-rc.11/EncodingDB-macOS-arm64.dmg"
+    },
+    {
+      "file": "encodingdb-client-linux.tar.gz",
+      "sha256": "d5a79aec43b5160a2bac605f43fc57169b54f21794da12ca67150c3434420b14",
+      "byteSize": 201134737,
+      "url": "https://github.com/oliverdougherC/Encoding_Database/releases/download/1.3.0-rc.11/encodingdb-client-linux.tar.gz"
+    },
+    {
+      "file": "encodingdb-client-windows.exe",
+      "sha256": "c4d66052c0a27bbd154b3294aa12c0b979a1b49da2f0e6a0c07c4223da3ef358",
+      "byteSize": 182751196,
+      "url": "https://github.com/oliverdougherC/Encoding_Database/releases/download/1.3.0-rc.11/encodingdb-client-windows.exe"
+    }
+  ]
+}

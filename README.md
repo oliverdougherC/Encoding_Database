@@ -9,11 +9,11 @@ Encoding Database is an open benchmarking platform for video encoding performanc
 
 ## Current release status
 
-**[1.3.0-rc.10 is published](https://github.com/oliverdougherC/Encoding_Database/releases/tag/1.3.0-rc.10)** and the updated website is deployed. Download the macOS DMG, Windows GUI or Linux archive from the [live run page](https://encodingdb.platinumlabs.dev/run), and verify the published SHA-256 checksums. The release is marked prerelease.
+Download the **[1.3.0-rc.11 prerelease](https://github.com/oliverdougherC/Encoding_Database/releases/tag/1.3.0-rc.11)** from the [live download page](https://encodingdb.platinumlabs.dev/run). Verify the SHA-256 checksum for the macOS disk image, Windows GUI or Linux archive before opening it.
 
-Collection and production upload acceptance passed for the named release builds. **PL remains provisional**, and scheduled production backup/failure-alert integration is still open; this is not yet an unattended-operations completion claim. See the [current release handoff](docs/FINAL_RELEASE_HANDOFF.md).
+The native package tests ran with submissions disabled. **PL remains provisional** and scheduled production backup and failure alerts remain open. See the [current release handoff](docs/FINAL_RELEASE_HANDOFF.md).
 
-All four clients share one clean release source and retain `client/0.3.9`, protocol `7.1` and the `ffmpeg-process-v1` timer. The frozen suite and `vmaf-v1-sdr-1080p` model remain unchanged. The declared scope is 1920×1080, 24 fps SDR BT.709; 4K, HDR and HFR transfer remain outside validation.
+The three downloads and the Windows console test build share one clean release source and retain `client/0.3.9`, protocol `7.1` and the `ffmpeg-process-v1` timer. The frozen suite and `vmaf-v1-sdr-1080p` model remain unchanged. The declared scope is 1920×1080, 24 fps SDR BT.709; 4K, HDR and HFR transfer remain outside validation.
 
 - Ordinary CLI, Single and GUI contribution use the authoritative artifact flow,
   with bounded campaigns, checkpoints and independent upload resume.
@@ -122,7 +122,7 @@ For authoritative V7 submissions, the client also uploads the encoded benchmark 
 
 ## Client downloads and commands
 
-The current public download is [1.3.0-rc.10](https://github.com/oliverdougherC/Encoding_Database/releases/tag/1.3.0-rc.10). All four native assets were built from `daa3e8e99e17e4cf99fb9440a90f96cbc25bdb2f` and independently downloaded again to verify their hashes. See [release acceptance](docs/collection-readiness/release-20261005/README.md) for new native F8 recovery cases and genuine production contribution/replay evidence.
+The [1.3.0-rc.11 packages](https://github.com/oliverdougherC/Encoding_Database/releases/tag/1.3.0-rc.11) were built from `562eae8b6e486aecd83c2d9e98830a05763e222b`. See the [verified public download sizes and SHA-256 checksums](docs/collection-readiness/release-20261224/publication.json) and [native test run](https://github.com/oliverdougherC/Encoding_Database/actions/runs/51540845581). The [rc.10 upload and replay tests](docs/collection-readiness/release-20261005/README.md) apply to the earlier builds.
 
 Original failures and earlier candidates remain in [the incident ledger](docs/collection-readiness/reliability-20260928/ORIGINAL-INCIDENTS.md) and the separate [rc.9 acceptance packet](docs/collection-readiness/overnight-20261004/README.md). They are historical evidence, not the identities of current downloads.
 
@@ -277,7 +277,7 @@ V7 artifact authorization uses `ARTIFACT_UPLOAD_SECRET` only on the server to si
 
 ## Version identities
 
-- Published project release: `1.3.0-rc.10` / `2026-10-05`, protocol `7.1`; all four native artifacts use `client/0.3.9` and the same clean source revision.
+- The published prerelease is `1.3.0-rc.11` (December 24, 2026) with protocol `7.1` and measurement identity `client/0.3.9`.
 - The rc.9 and earlier candidate packages remain diagnostic evidence; their hashes are not relabeled as current release builds.
 - Historical project release: `1.2.0` / `client/0.2.0`, protocol `7.0` (historical timing).
 - Minimum accepted client implementation version: `client/0.3.0`.
@@ -384,8 +384,7 @@ Its test volumes, network, ports and credentials are isolated from production.
 Production env validation, coherent database/artifact backup/restore, pre-V7 migration
 rehearsal, and the later PL activation procedure are documented in
 [PL production activation](docs/PL_V7_PRODUCTION_ACTIVATION.md). Collection can
-operate with PL unavailable: the rc.10 collection/UI release has passed its own
-acceptance and is deployed. Validated PL remains a separate open gate. Genuine
+operate with PL unavailable. Validated PL remains a separate open gate. Genuine
 reviews and independent holdout evaluation cannot be replaced by unit tests or
 a source-preparation document.
 
