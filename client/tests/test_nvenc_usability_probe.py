@@ -1,4 +1,5 @@
 """Guard the physical RTX 5090 minimum-dimension failure without widening other probes."""
+import os
 from pathlib import Path
 import subprocess
 from unittest import mock
@@ -37,7 +38,10 @@ def test_nvenc_uses_canonical_dimensions_and_measured_device(encoder):
     assert cmd == ['locked-ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
                    'testsrc=size=1920x1080:rate=30', '-frames:v', '8', '-pix_fmt', 'yuv420p',
                    '-c:v', encoder, '-gpu', '0', '-an', cmd[-1]]
-    assert kwargs == {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, 'text': True, 'timeout': 8}
+    expected = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, 'text': True, 'timeout': 8}
+    if os.name == 'nt':
+        expected['creationflags'] = subprocess.CREATE_NO_WINDOW
+    assert kwargs == expected
 
 
 @pytest.mark.parametrize('encoder', ['h264_qsv', 'h264_amf', 'h264_videotoolbox', 'hevc_videotoolbox'])

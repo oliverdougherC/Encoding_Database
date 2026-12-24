@@ -74,7 +74,7 @@ class _FaultHandler(BaseHTTPRequestHandler):
             return
         if type(self).first_body_byte is not None:
             type(self).first_body_byte.set()
-        time.sleep(10.0)
+        self.server.finish.wait(10.0)
         self.close_connection = True
 
     def _drip_body(self, code: int, extra_headers: Optional[dict] = None) -> None:
@@ -184,9 +184,18 @@ class _FaultHandler(BaseHTTPRequestHandler):
         return
 
 
+def _stop(server):
+    # Let a Windows socket that is still in recv finish after the assertions.
+    # Stop the accept loop before closing its handle on every platform.
+    server.finish.set()
+    server.shutdown()
+    server.server_close()
+
+
 def _start(handler):
     server = _FaultServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server.finish = threading.Event()
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_port}"
 
@@ -246,7 +255,7 @@ def test_oversized_error_body_stops_at_byte_cap_and_closes(tmp_path):
             "client never closed the oversized response"
         assert _FaultHandler.body_bytes_written <= (65536 + (3 << 20))
     finally:
-        server.server_close()
+        _stop(server)
 
 
 def test_drip_fed_error_body_stops_at_phase_deadline(tmp_path):
@@ -262,7 +271,7 @@ def test_drip_fed_error_body_stops_at_phase_deadline(tmp_path):
         assert elapsed < 3.0, f"drip-fed body was consumed for {elapsed:.1f}s"
         assert raised.value.retryable
     finally:
-        server.server_close()
+        _stop(server)
 
 
 def test_permanent_rejection_with_endless_body_is_bounded(tmp_path):
@@ -278,7 +287,7 @@ def test_permanent_rejection_with_endless_body_is_bounded(tmp_path):
         assert raised.value.retryable is False
         assert raised.value.status_code == 400
     finally:
-        server.server_close()
+        _stop(server)
 
 
 def test_429_retry_after_survives_hostile_body(tmp_path):
@@ -294,7 +303,7 @@ def test_429_retry_after_survives_hostile_body(tmp_path):
         assert raised.value.retryable
         assert raised.value.retry_after == pytest.approx(7.0)
     finally:
-        server.server_close()
+        _stop(server)
 
 
 def test_cancel_during_blocked_error_body_is_bounded(tmp_path):
@@ -326,7 +335,8 @@ def test_cancel_during_blocked_error_body_is_bounded(tmp_path):
         assert elapsed < 2.5, f"cancel took {elapsed:.1f}s"
         assert len(outcome) == 1 and isinstance(outcome[0], SubmissionCancelled), outcome
     finally:
-        server.server_close()
+        _stop(server)
+    assert _wait_until(lambda: network.owned_worker_census() == 0)
 
 
 def test_legacy_submit_stall_honours_caller_deadline(tmp_path):
@@ -345,7 +355,7 @@ def test_legacy_submit_stall_honours_caller_deadline(tmp_path):
         assert time.monotonic() - started < 3.0
     finally:
         stall.set()
-        server.server_close()
+        _stop(server)
 
 
 # --------------------------------------------------------------------------
@@ -443,7 +453,7 @@ def test_submit_spooled_path_deadline_prevents_network(tmp_path):
         assert _FaultHandler.seen == []
         assert spool.count_pending_entries(queue) == 1
     finally:
-        server.server_close()
+        _stop(server)
 
 
 def test_replay_spool_deadline_admits_nothing(tmp_path):
@@ -457,7 +467,7 @@ def test_replay_spool_deadline_admits_nothing(tmp_path):
         assert _FaultHandler.seen == []
         assert spool.count_pending_entries(queue) == 1
     finally:
-        server.server_close()
+        _stop(server)
 
 
 def test_artifact_transport_external_deadline_during_auth(tmp_path):
@@ -476,7 +486,7 @@ def test_artifact_transport_external_deadline_during_auth(tmp_path):
         assert "PUT" not in _FaultHandler.seen
     finally:
         stall.set()
-        server.server_close()
+        _stop(server)
 
 
 def test_checkpoint_replay_cancel_keeps_entry(tmp_path):
@@ -509,7 +519,7 @@ def test_checkpoint_replay_cancel_keeps_entry(tmp_path):
         assert os.path.isfile(path)
     finally:
         stall.set()
-        server.server_close()
+        _stop(server)
 
 
 # --------------------------------------------------------------------------
@@ -554,7 +564,7 @@ def test_hold_release_reaps_owned_worker_before_returning(tmp_path, monkeypatch)
         assert spool.count_pending_entries(queue) == 1  # cancelled -> retained
     finally:
         stall.set()
-        server.server_close()
+        _stop(server)
 
 
 def test_nonquiescent_release_retains_exclusion(tmp_path, monkeypatch):
@@ -614,7 +624,7 @@ def test_nonquiescent_release_retains_exclusion(tmp_path, monkeypatch):
         assert _FaultHandler.seen.count("POST /submit") == 1
     finally:
         stall.set()
-        server.server_close()
+        _stop(server)
 
 
 def test_census_reports_no_owned_workers_without_activity():

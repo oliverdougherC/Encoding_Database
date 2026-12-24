@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import type { PrismaClient, Prisma } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { prisma } from '../db.js';
 import {
   buildAuthoritativeQualityAnalysisRecord,
@@ -397,6 +397,7 @@ export interface ArtifactAnalyzer {
 }
 
 export interface ArtifactPipelinePersistence {
+  withRunCreationTransaction?<T>(work: (persistence: ArtifactPipelinePersistence) => Promise<T>): Promise<T>;
   getCompatibilityProtocols?(): Promise<StoredBenchmarkProtocol[]>;
   resolveOrBootstrapBenchmarkProtocol(input: BenchmarkProtocolBootstrapInput): Promise<StoredBenchmarkProtocol>;
   upsertCanonicalTestClip(input: SuiteTestClipRecordInput): Promise<StoredTestClip>;
@@ -642,7 +643,7 @@ function buildDefaultConfig(): ArtifactPipelineConfig {
       provider: 'localfs',
       bucket: null,
     },
-    storageQuotaBytes: Number.isFinite(storageQuotaBytes) && storageQuotaBytes > 0 ? storageQuotaBytes : null,
+    storageQuotaBytes: storageQuotaBytes === 0 ? null : storageQuotaBytes,
     storageReserveBytes: Number(process.env.ARTIFACT_STORAGE_RESERVE_BYTES || 512 * 1024 * 1024),
     analyzerVersion: process.env.ARTIFACT_ANALYZER_VERSION || DEFAULT_ANALYZER_VERSION,
     autoAnalyzeOnUpload: String(process.env.ARTIFACT_AUTO_ANALYZE || '1') !== '0',
@@ -657,16 +658,49 @@ function buildDefaultConfig(): ArtifactPipelineConfig {
 
 export function mergeArtifactPipelineConfig(overrides: Partial<ArtifactPipelineConfig> | undefined): ArtifactPipelineConfig {
   const base = buildDefaultConfig();
-  if (!overrides) return base;
-  return {
+  return validateArtifactPipelineConfig({
     ...base,
     ...overrides,
-    allowedMimeTypes: overrides.allowedMimeTypes ?? base.allowedMimeTypes,
+    allowedMimeTypes: overrides?.allowedMimeTypes ?? base.allowedMimeTypes,
     storage: {
       ...base.storage,
-      ...(overrides.storage ?? {}),
+      ...(overrides?.storage ?? {}),
     },
-  };
+  });
+}
+
+function validateArtifactPipelineConfig(config: ArtifactPipelineConfig): ArtifactPipelineConfig {
+  if (!config.uploadTokenSecret?.trim()) throw new Error('ARTIFACT_UPLOAD_SECRET must not be empty');
+  if (process.env.NODE_ENV === 'production') {
+    const secret = config.uploadTokenSecret.trim();
+    if (secret.length < 32 || /(change[_-]?me|replace[_-]?me|dev-only|placeholder|example\.(com|invalid)|localhost)/i.test(secret)) {
+      throw new Error('ARTIFACT_UPLOAD_SECRET must be a non-placeholder value of at least 32 characters in production');
+    }
+    if (config.storageQuotaBytes == null) throw new Error('storageQuotaBytes must be bounded in production');
+    if (config.validateMediaBeforePublish !== true) throw new Error('validateMediaBeforePublish must be enabled in production');
+  }
+  for (const key of ['uploadTokenTtlMs', 'maxArtifactBytes', 'authRateLimitWindowMs', 'authRateLimitMax',
+    'uploadRateLimitWindowMs', 'uploadRateLimitMax', 'maxConcurrentUploads', 'maxPendingArtifacts',
+    'maxPendingAnalyses', 'analysisPollIntervalMs', 'analysisLeaseMs', 'analysisMaxAttempts', 'analysisMaxConcurrent'] as const) {
+    if (!Number.isSafeInteger(config[key]) || config[key] < 1) throw new Error(`${key} must be a positive safe integer`);
+  }
+  for (const key of ['storageReserveBytes', 'analysisRetryBackoffMs'] as const) {
+    if (!Number.isSafeInteger(config[key]) || config[key] < 0) throw new Error(`${key} must be a non-negative safe integer`);
+  }
+  if (config.storageQuotaBytes != null && (!Number.isSafeInteger(config.storageQuotaBytes) || config.storageQuotaBytes < 1)) {
+    throw new Error('storageQuotaBytes must be a positive safe integer or null outside production');
+  }
+  // Node clamps overflowing timer delays to 1 ms, which defeats polling and
+  // lease/retry budgets instead of making them more conservative.
+  for (const key of ['analysisPollIntervalMs', 'analysisLeaseMs', 'analysisRetryBackoffMs'] as const) {
+    if (config[key] > 2_147_483_647) throw new Error(`${key} exceeds the supported timer delay`);
+  }
+  for (const [key, fallback] of Object.entries({ ARTIFACT_UPLOAD_DEADLINE_MS: 300_000,
+    ARTIFACT_NATIVE_TIMEOUT_MS: 300_000, ARTIFACT_PROBE_TIMEOUT_MS: 60_000, ARTIFACT_RESERVATION_MS: 900_000 })) {
+    const value = Number(process.env[key] ?? fallback);
+    if (!Number.isSafeInteger(value) || value < 1 || value > 86_400_000) throw new Error(`${key} must be within 1 ms and 24 hours`);
+  }
+  return config;
 }
 
 function normalizeVersionSegment(value: string): string | number {
@@ -815,13 +849,17 @@ function signUploadToken(payload: JsonObject, secret: string): string {
 }
 
 function verifyUploadToken(token: string, secret: string): JsonObject {
-  const [body, sig] = token.split('.');
-  if (!body || !sig) throw new Error('Malformed upload token');
+  const parts = token.split('.');
+  const [body, sig] = parts;
+  if (parts.length !== 2 || !body || !sig || !/^[A-Za-z0-9_-]+$/.test(body) || !/^[A-Za-z0-9_-]+$/.test(sig)) throw new HttpError(401, 'Malformed upload token');
   const expected = crypto.createHmac('sha256', secret).update(body).digest();
   const provided = fromBase64Url(sig);
-  if (!compareBytes(expected, provided)) throw new Error('Invalid upload token signature');
-  const parsed = JSON.parse(fromBase64Url(body).toString('utf8')) as JsonObject;
-  return parsed;
+  if (!compareBytes(expected, provided)) throw new HttpError(401, 'Invalid upload token signature');
+  try {
+    const parsed = asJsonObject(JSON.parse(fromBase64Url(body).toString('utf8')));
+    if (parsed) return parsed;
+  } catch { /* Invalid signed payloads are still invalid capabilities. */ }
+  throw new HttpError(401, 'Malformed upload token payload');
 }
 
 function buildObjectKey(sha256: string): string {
@@ -1605,7 +1643,6 @@ function bundleToResponse(bundle: RunArtifactBundle): JsonObject {
       statusReason: bundle.run.statusReason,
       workloadId: bundle.run.workloadId,
       encodeTimerBoundary: bundle.run.encodeTimerBoundary ?? null,
-      clientQualityDebug: bundle.run.clientQualityDebug ?? null,
       energyDomains: bundle.run.energyDomains ?? null,
       decodeBenchmark: bundle.run.decodeBenchmark ?? null,
       measurementGroup: bundle.measurementGroup ?? null,
@@ -1619,7 +1656,6 @@ function bundleToResponse(bundle: RunArtifactBundle): JsonObject {
       storageState: bundle.artifact.storageState,
       stateReason: bundle.artifact.stateReason,
       mediaContainer: bundle.artifact.mediaContainer,
-      storageKey: bundle.artifact.storageKey,
       uploadedAt: bundle.artifact.uploadedAt?.toISOString() ?? null,
       verifiedAt: bundle.artifact.verifiedAt?.toISOString() ?? null,
       retainedAt: bundle.artifact.retainedAt?.toISOString() ?? null,
@@ -1665,7 +1701,6 @@ function bundleToResponse(bundle: RunArtifactBundle): JsonObject {
         leaseExpiresAt: analysis.leaseExpiresAt?.toISOString() ?? null,
         startedAt: analysis.startedAt?.toISOString() ?? null,
         completedAt: analysis.completedAt?.toISOString() ?? null,
-        lastError: analysis.lastError,
         lastErrorAt: analysis.lastErrorAt?.toISOString() ?? null,
         createdAt: analysis.createdAt.toISOString(),
         updatedAt: analysis.updatedAt.toISOString(),
@@ -1680,6 +1715,8 @@ class AuthoritativeAnalysisCoordinator {
   private draining = false;
   private stopped = false;
   private readonly claimControllers = new Set<AbortController>();
+  private readonly claimTasks = new Set<Promise<void>>();
+  private drainTask: Promise<void> | null = null;
   private drainRequested = false;
   private timer: NodeJS.Timeout | null = null;
 
@@ -1689,7 +1726,19 @@ class AuthoritativeAnalysisCoordinator {
     private readonly config: ArtifactPipelineConfig,
   ) {}
 
-  stop(): void { this.stopped = true; if (this.timer) clearInterval(this.timer); for (const controller of this.claimControllers) controller.abort(); }
+  stop(): Promise<void> {
+    this.stopped = true;
+    this.drainRequested = false;
+    if (this.timer) clearInterval(this.timer);
+    for (const controller of this.claimControllers) controller.abort();
+    return this.waitForStop();
+  }
+
+  private async waitForStop(): Promise<void> {
+    // A pending claim may still need to release its newly acquired lease.
+    if (this.drainTask) await Promise.allSettled([this.drainTask]);
+    await Promise.allSettled([...this.claimTasks]);
+  }
 
   start(): void {
     if (this.stopped || this.started) return;
@@ -1711,12 +1760,12 @@ class AuthoritativeAnalysisCoordinator {
     this.drainRequested = true;
     if (this.draining) return;
     this.draining = true;
-    void this.runDrainLoop();
+    this.drainTask = this.runDrainLoop();
   }
 
   private async runDrainLoop(): Promise<void> {
     try {
-      while (this.drainRequested) {
+      while (this.drainRequested && !this.stopped) {
         this.drainRequested = false;
         await this.drainOnce();
       }
@@ -1724,10 +1773,7 @@ class AuthoritativeAnalysisCoordinator {
       console.error('Artifact queue drain failed:', normalizeError(error));
     } finally {
       this.draining = false;
-      if (this.drainRequested) {
-        this.draining = true;
-        void this.runDrainLoop();
-      }
+      if (this.drainRequested && !this.stopped) this.requestDrain();
     }
   }
 
@@ -1751,10 +1797,12 @@ class AuthoritativeAnalysisCoordinator {
         break;
       }
       this.active += 1;
-      void this.processClaim(claim).finally(() => {
+      const task = this.processClaim(claim).finally(() => {
         this.active = Math.max(0, this.active - 1);
+        this.claimTasks.delete(task);
         this.requestDrain();
       });
+      this.claimTasks.add(task);
     }
   }
 
@@ -1763,10 +1811,11 @@ class AuthoritativeAnalysisCoordinator {
     this.claimControllers.add(abort);
     if (this.stopped) abort.abort();
     let renewing = false;
+    let renewal: Promise<void> | null = null;
     const renew = setInterval(() => {
       if (renewing || !this.persistence.renewAnalysisLease || !claim.analysis.leaseToken) return;
       renewing = true;
-      void this.persistence.renewAnalysisLease(claim.analysis.id, claim.analysis.leaseToken, new Date(Date.now() + this.config.analysisLeaseMs))
+      renewal = this.persistence.renewAnalysisLease(claim.analysis.id, claim.analysis.leaseToken, new Date(Date.now() + this.config.analysisLeaseMs))
         .then(owned => { if (!owned) abort.abort(); }).catch(() => abort.abort()).finally(() => { renewing = false; });
     }, Math.max(10, Math.floor(this.config.analysisLeaseMs / 3)));
     renew.unref();
@@ -1784,14 +1833,22 @@ class AuthoritativeAnalysisCoordinator {
       } catch (leaseError) {
         console.error('Analysis claim no longer writable:', normalizeError(leaseError));
       }
-    } finally { clearInterval(renew); this.claimControllers.delete(abort); }
+    } finally {
+      clearInterval(renew);
+      if (renewal) await renewal;
+      this.claimControllers.delete(abort);
+    }
   }
 
 }
 
 const BACKGROUND_ARTIFACT_SERVICES = new Set<ArtifactPipelineService>();
 
-export function stopArtifactPipelineBackgroundWork(): void { for (const service of BACKGROUND_ARTIFACT_SERVICES) service.stopBackgroundWork(); stopNativeProcesses(); }
+export function stopArtifactPipelineBackgroundWork(): Promise<void> {
+  const stopped = [...BACKGROUND_ARTIFACT_SERVICES].map(service => service.stopBackgroundWork());
+  stopNativeProcesses();
+  return Promise.allSettled(stopped).then(() => {});
+}
 
 export function startArtifactPipelineBackgroundWork(): void {
   for (const service of BACKGROUND_ARTIFACT_SERVICES) {
@@ -1814,6 +1871,7 @@ export class ArtifactPipelineService {
     suiteManifest: SuiteV1Manifest,
     private readonly onDerivedRecompute: ((payload: DerivedRecomputeHookPayload) => Promise<void> | void) | undefined,
   ) {
+    validateArtifactPipelineConfig(config);
     this.storage = new LocalArtifactStorage(config.storage);
     this.coordinator = new AuthoritativeAnalysisCoordinator(persistence, this, config);
     this.authLimiter = new WindowCounter(config.authRateLimitMax, config.authRateLimitWindowMs);
@@ -1821,7 +1879,7 @@ export class ArtifactPipelineService {
     this.suiteManifest = suiteManifest;
   }
 
-  stopBackgroundWork(): void { this.coordinator.stop(); }
+  stopBackgroundWork(): Promise<void> { return this.coordinator.stop(); }
 
   startBackgroundWork(): void {
     void this.storage.cleanupAbandonedStaging().catch(error => console.error('Staging cleanup failed:', normalizeError(error)));
@@ -1831,8 +1889,14 @@ export class ArtifactPipelineService {
   async createRun(input: CreateRunRequestInput): Promise<{ bundle: RunArtifactBundle; created: boolean }> {
     if (input.artifact.role !== 'ENCODED') throw new HttpError(400, 'Canonical runs require an ENCODED artifact');
     if (input.artifact.byteSize > this.config.maxArtifactBytes) throw new HttpError(413, 'Artifact exceeds maximum allowed size');
-    const resolvedInput = await this.resolveCreateRunInput(input);
-    return await this.persistence.createOrFetchRun({ ...resolvedInput, admission: await this.admissionBudget() });
+    const admission = await this.admissionBudget();
+    const create = async (persistence: ArtifactPipelinePersistence) => {
+      const resolvedInput = await this.resolveCreateRunInput(input, persistence);
+      return persistence.createOrFetchRun({ ...resolvedInput, admission });
+    };
+    return this.persistence.withRunCreationTransaction
+      ? this.persistence.withRunCreationTransaction(create)
+      : create(this.persistence);
   }
 
   async authorizeUpload(ip: string, benchmarkRunId: string, role: ArtifactRoleValue, body: z.infer<typeof UPLOAD_AUTH_SCHEMA>): Promise<JsonObject> {
@@ -2147,9 +2211,9 @@ export class ArtifactPipelineService {
     return await this.persistence.requeueRejectedArtifact({ artifactId: bundle.artifact.id, operator: audit.operator, reason: audit.reason });
   }
 
-  private async resolveCreateRunInput(input: CreateRunRequestInput): Promise<CreateRunInput> {
+  private async resolveCreateRunInput(input: CreateRunRequestInput, persistence: ArtifactPipelinePersistence): Promise<CreateRunInput> {
     const canonicalBenchmarkProtocol = assertCanonicalProtocolRules(input.benchmarkProtocol, this.suiteManifest.suiteVersion);
-    const benchmarkProtocol = await this.persistence.resolveOrBootstrapBenchmarkProtocol(canonicalBenchmarkProtocol);
+    const benchmarkProtocol = await persistence.resolveOrBootstrapBenchmarkProtocol(canonicalBenchmarkProtocol);
     if (benchmarkProtocol.state && benchmarkProtocol.state !== 'ACTIVE') {
       throw new HttpError(409, `Benchmark protocol ${benchmarkProtocol.protocolVersion} is not active`);
     }
@@ -2158,7 +2222,7 @@ export class ArtifactPipelineService {
     if (benchmarkProtocol.sourceSuiteVersion !== clip.suiteVersion) {
       throw new HttpError(409, `Benchmark protocol suite ${benchmarkProtocol.sourceSuiteVersion} is incompatible with clip suite ${clip.suiteVersion}`);
     }
-    const testClip = await this.persistence.upsertCanonicalTestClip(
+    const testClip = await persistence.upsertCanonicalTestClip(
       buildSuiteTestClipRecordInput(this.suiteManifest, clip.entry),
     );
     if (input.workloadId && input.workloadId !== testClip.workloadId) {
@@ -2168,8 +2232,8 @@ export class ArtifactPipelineService {
       throw new HttpError(409, `Declared testClip workloadId ${input.testClip.workloadId} does not match canonical clip workload ${testClip.workloadId}`);
     }
 
-    const recipe = await this.persistence.resolveOrBootstrapRecipe(input.recipe);
-    const environment = await this.persistence.resolveOrBootstrapEnvironment(input.environment);
+    const recipe = await persistence.resolveOrBootstrapRecipe(input.recipe);
+    const environment = await persistence.resolveOrBootstrapEnvironment(input.environment);
     if (!environment.clientVersion) {
       throw new HttpError(409, 'Resolved environment is missing canonical clientVersion');
     }
@@ -2317,10 +2381,11 @@ function serializeError(error: unknown): { status: number; body: JsonObject } {
       body: { error: error.message },
     };
   }
+  console.error('Artifact pipeline request failed:', normalizeError(error));
   return {
     status: 500,
     body: {
-      error: normalizeError(error),
+      error: 'Internal Server Error',
     },
   };
 }
@@ -2379,6 +2444,27 @@ export function createDefaultDerivedRecomputeCallback(rootClient: PrismaClient, 
         orderBy: { updatedAt: 'desc' },
       });
       if (!scoreContexts.length) return;
+
+      if (triggerRun.benchmarkProtocol.protocolVersion !== '7.1') {
+        // Legacy membership certificates carry IDs, not value digests. Hold source
+        // scoring rows before reading values so direct SQL edits cannot overtake
+        // publication. Pending/invalid cleanup owns QA before Run; those rows do
+        // not contribute PL and must remain outside this Run-before-QA lock set.
+        // Invalidation triggers write only DerivedResult and never acquire our global
+        // publication lock or sibling source rows.
+        await tx.$queryRaw(Prisma.sql`SELECT r.id FROM "BenchmarkRun" r WHERE
+          r."benchmarkProtocolId" = ${triggerRun.benchmarkProtocolId} AND r."workloadId" = ${triggerRun.workloadId}
+          AND r."recipeId" = ${triggerRun.recipeId} AND r."environmentId" = ${triggerRun.environmentId}
+          AND r.status IN ('ACCEPTED', 'SUSPECT')
+          AND EXISTS (SELECT 1 FROM "QualityAnalysis" completed WHERE completed."benchmarkRunId" = r.id AND completed.status IN ('COMPLETE', 'SUSPECT', 'REJECTED'))
+          ORDER BY r.id FOR NO KEY UPDATE`);
+        await tx.$queryRaw(Prisma.sql`SELECT a.id FROM "QualityAnalysis" a JOIN "BenchmarkRun" r ON r.id = a."benchmarkRunId" WHERE
+          a."metricModelId" = ${payload.metricModelId} AND r."benchmarkProtocolId" = ${triggerRun.benchmarkProtocolId}
+          AND r."workloadId" = ${triggerRun.workloadId} AND r."recipeId" = ${triggerRun.recipeId} AND r."environmentId" = ${triggerRun.environmentId}
+          AND r.status IN ('ACCEPTED', 'SUSPECT')
+          AND EXISTS (SELECT 1 FROM "QualityAnalysis" completed WHERE completed."benchmarkRunId" = r.id AND completed.status IN ('COMPLETE', 'SUSPECT', 'REJECTED'))
+          ORDER BY a.id FOR NO KEY UPDATE OF a`);
+      }
 
       const analyses = await client.qualityAnalysis.findMany({
         where: {
@@ -2575,6 +2661,7 @@ export function createArtifactPipelineRouter(options: ArtifactPipelineOptions = 
       const role = String(req.params.role || '');
       assertArtifactRole(role);
       const response = await service.authorizeUpload(requestIp(req), String(req.params.benchmarkRunId), role, payload);
+      res.setHeader('Cache-Control', 'no-store');
       res.json(response);
     } catch (error) {
       const serialized = serializeError(error);
@@ -2941,6 +3028,24 @@ function mergeRetainedStateDetails(prior: unknown, next: unknown): Record<string
 
 export function createPrismaArtifactPipelinePersistence(client: PrismaClient, config = mergeArtifactPipelineConfig(undefined)): ArtifactPipelinePersistence {
   return {
+    async withRunCreationTransaction(work) {
+      return client.$transaction(async tx => {
+        // Intake metadata is public input too: rollback its bootstraps when a
+        // later identity, timing, group or capacity check rejects the run.
+        // Acquire the existing capacity lock before identity upserts to preserve
+        // a consistent lock order with the final admission transaction.
+        await lockCapacity(tx);
+        const scopedClient = new Proxy(tx, {
+          get(target, key) {
+            // Reuse persistence helpers inside this already-owned transaction;
+            // Prisma transaction clients do not support nested transactions.
+            if (key === '$transaction') return async (callback: (scope: typeof tx) => Promise<unknown>) => callback(target);
+            return Reflect.get(target, key);
+          },
+        }) as unknown as PrismaClient;
+        return work(createPrismaArtifactPipelinePersistence(scopedClient, config));
+      }, { timeout: 30_000, maxWait: 30_000 });
+    },
     async getCompatibilityProtocols() {
       return client.benchmarkProtocol.findMany({ where: { OR: [{ state: 'ACTIVE' }, {
         protocolVersion: SERVER_CANONICAL_PROTOCOL_VERSION, sourceSuiteVersion: SUITE_V1_VERSION,
@@ -3363,6 +3468,13 @@ export function createPrismaArtifactPipelinePersistence(client: PrismaClient, co
             }
           }
         }
+        // All writers take lockCapacity before reading. A new client key
+        // must not count the exact same immutable measurement twice.
+        const duplicate = await tx.benchmarkRun.findFirst({
+          where: { immutablePayloadHash: contentHash },
+          select: { id: true },
+        });
+        if (duplicate) throw new HttpError(409, 'Measurement already registered under another idempotency key');
         if (input.admission) await assertAdmission(tx, input.artifact.byteSize, input.admission);
         const createdAt = await databaseNow(tx);
         const created = await tx.benchmarkRun.create({
@@ -3651,12 +3763,14 @@ export function createPrismaArtifactPipelinePersistence(client: PrismaClient, co
       const jobs = await client.qualityAnalysis.findMany({ where: { recomputePending: true } as any, orderBy: { updatedAt: 'asc' }, take: 10 });
       const active = loadActiveRecommendationContextIdentity();
       if (active && jobs.length < 10) {
-        const dirty = await client.$queryRawUnsafe<Array<{ id: string }>>(`SELECT DISTINCT representative.id FROM "DerivedResultGroupDependency" dependency
-          JOIN "DerivedResult" d ON d.id = dependency."derivedResultId" JOIN "ScoreContext" c ON c.id = d."scoreContextId"
+        const dirty = await client.$queryRawUnsafe<Array<{ id: string }>>(`SELECT DISTINCT representative.id FROM "DerivedResult" d JOIN "ScoreContext" c ON c.id = d."scoreContextId"
+          JOIN "BenchmarkProtocol" b ON b.id = d."benchmarkProtocolId"
+          LEFT JOIN "DerivedResultGroupDependency" dependency ON dependency."derivedResultId" = d.id
           JOIN LATERAL (SELECT a.id FROM "QualityAnalysis" a JOIN "BenchmarkRun" r ON r.id = a."benchmarkRunId"
             WHERE r."benchmarkProtocolId" = d."benchmarkProtocolId" AND r."workloadId" = d."workloadId" AND r."recipeId" = d."recipeId" AND r."environmentId" = d."environmentId" AND a."metricModelId" = c."qualityModelId"
             ORDER BY a."createdAt" DESC, a.id DESC LIMIT 1) representative ON true
-          WHERE (dependency."invalidatedAt" IS NOT NULL OR d."evidenceSummary"->'measurementGroupSnapshot'->>'version' IS DISTINCT FROM $5) AND d.kind = 'WORKLOAD' AND c."contextVersion" = $1 AND c."formulaVersion" = $2 AND c."qualityModelId" = $3 AND c."referenceFrontier"->>'contextHash' = $4
+          WHERE ((b."protocolVersion" = '7.1' AND (dependency."invalidatedAt" IS NOT NULL OR d."evidenceSummary"->'measurementGroupSnapshot'->>'version' IS DISTINCT FROM $5))
+            OR (b."protocolVersion" <> '7.1' AND d."invalidatedAt" IS NOT NULL)) AND d.kind = 'WORKLOAD' AND c."contextVersion" = $1 AND c."formulaVersion" = $2 AND c."qualityModelId" = $3 AND c."referenceFrontier"->>'contextHash' = $4
           LIMIT 10`, active.contextVersion, active.formulaVersion, active.qualityModelId, active.hash, MEASUREMENT_GROUP_STATE_VERSION);
         const extra = await client.qualityAnalysis.findMany({ where: { id: { in: dirty.map(row => row.id).filter(id => !jobs.some(job => job.id === id)) } } });
         jobs.push(...extra.slice(0, 10 - jobs.length));

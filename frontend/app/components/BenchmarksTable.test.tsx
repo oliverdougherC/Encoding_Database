@@ -199,6 +199,14 @@ describe("results table structure", () => {
     expect(screen.getByRole("button", { name: /FPS/ }).closest("th")).toHaveAttribute("aria-sort", "ascending");
   });
 
+  it("offers a named mobile sort and only one sorted column", () => {
+    const { container } = renderTable([makeRow()]);
+    fireEvent.change(screen.getByLabelText("Sort by"), { target: { value: "samples" } });
+    expect(container.querySelectorAll('th[aria-sort="descending"]')).toHaveLength(1);
+    expect(screen.getByRole("columnheader", { name: "Runs" })).toHaveAttribute("aria-sort", "descending");
+    expect(screen.getByRole("checkbox").getAttribute("aria-label")).toContain("libx265");
+  });
+
   it("keeps the empty state a single spanning row inside the table flow", () => {
     const { container } = renderTable([]);
     expect(screen.getByText(/No benchmark results match these filters/)).toBeInTheDocument();

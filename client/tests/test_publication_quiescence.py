@@ -24,7 +24,6 @@ submit_artifact_submission / create-auth-PUT-read-close over loopback HTTP,
 continuation) lives in test_publication_transport_acceptance.py.
 """
 
-import fcntl
 import os
 import subprocess
 import sys
@@ -294,7 +293,6 @@ def _wait_event_any(children, ctl, names, owner, timeout=25.0):
         f"{_child_diagnostics(children)}")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX flock semantics")
 def test_f1_collector_excluded_when_plain_publisher_exits_first(tmp_path):
     # Review's reproduction order: the plain publisher exits BEFORE the
     # deferred worker's I/O ends; a dropped shared lock lets the collector
@@ -302,7 +300,6 @@ def test_f1_collector_excluded_when_plain_publisher_exits_first(tmp_path):
     _run_f1_matrix(tmp_path, plain_publisher_exits_first=True)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX flock semantics")
 def test_f1_collector_excluded_when_plain_publisher_outlives_worker(tmp_path):
     # Opposite finish order: the plain publisher outlives the deferred
     # worker's I/O; the collector stays excluded during the live window and
@@ -314,7 +311,6 @@ def test_f1_collector_excluded_when_plain_publisher_outlives_worker(tmp_path):
 # F1b: deferred release must not lose shared ownership semantics in-process
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX flock semantics")
 def test_f1_deferred_release_preserves_shared_lock_and_coexistence(tmp_path, monkeypatch):
     """While a deferred releaser waits for its owned worker: a fresh
     descriptor must be refused EX (ownership retained) AND a second publisher
@@ -355,7 +351,7 @@ def test_f1_deferred_release_preserves_shared_lock_and_coexistence(tmp_path, mon
             with open(os.path.join(str(tmp_path / "phase"), "phase.lock"),
                       "a+b") as probe:
                 with pytest.raises(BlockingIOError):
-                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    spool._lock_file(probe, exclusive=True)
             # Shared publication must still coexist with the deferred releaser.
             with spool.host_phase_hold("publication") as acquired:
                 assert acquired
@@ -366,8 +362,8 @@ def test_f1_deferred_release_preserves_shared_lock_and_coexistence(tmp_path, mon
             try:
                 with open(os.path.join(str(tmp_path / "phase"), "phase.lock"),
                           "a+b") as probe:
-                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                    spool._lock_file(probe, exclusive=True)
+                    spool._unlock_file(probe)
                 break
             except BlockingIOError:
                 time.sleep(0.05)

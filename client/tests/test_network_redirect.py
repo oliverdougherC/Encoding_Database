@@ -4,7 +4,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import ClassVar, List, Optional
 
-from client.network import submit
+from unittest.mock import Mock
+
+from client.network import _get_submit_token_headers, SubmitError, _submit_redirect, submit
 
 
 class _RedirectHandler(BaseHTTPRequestHandler):
@@ -40,6 +42,30 @@ class _RedirectHandler(BaseHTTPRequestHandler):
 
 
 class SubmitRedirectTests(unittest.TestCase):
+    def test_token_fetch_stays_on_origin_and_bounds_challenge(self):
+        requests = Mock()
+        body = {"token": "a" * 32, "pow": {"difficulty": 65}}
+        requests.get.return_value.status_code = 200
+        requests.get.return_value.iter_content.return_value = [json.dumps(body).encode()]
+        self.assertEqual(_get_submit_token_headers(requests, "https://example.test"), {})
+        self.assertFalse(requests.get.call_args.kwargs["allow_redirects"])
+        self.assertTrue(requests.get.call_args.kwargs["stream"])
+        requests.get.return_value.close.assert_called()
+        body["pow"]["difficulty"] = 0
+        requests.get.return_value.iter_content.return_value = [json.dumps(body).encode()]
+        self.assertEqual(_get_submit_token_headers(requests, "https://example.test"),
+                         {"x-ingest-token": "a" * 32})
+
+    def test_preserve_only_same_origin_post_redirects(self):
+        url = "https://example.test/submit"
+        self.assertEqual(_submit_redirect(url, "/v2", 308), "https://example.test/v2")
+        for target, status in [("//other.test/", 307), ("http://example.test", 307),
+                               ("https://example.test:9000", 308), ("/", 302),
+                               ("https://user@example.test/", 307), ("", 307)]:
+            with self.subTest(target=target), self.assertRaises(SubmitError) as rejected:
+                _submit_redirect(url, target, status)
+            self.assertFalse(rejected.exception.retryable)
+
     def test_submit_handles_relative_redirect_location(self) -> None:
         _RedirectHandler.paths = []
         _RedirectHandler.final_body = None

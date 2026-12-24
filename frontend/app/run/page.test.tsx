@@ -26,6 +26,12 @@ describe("downloadModel", () => {
     for (const item of model.items) expect(item.href).toBeNull();
   });
 
+  it("rejects a matching tag on another download host", () => {
+    const model = downloadModel({ [downloadBaseEnvVar]: `https://example.test/download/${projectTag}` });
+    expect(model.published).toBe(false);
+    for (const item of model.items) expect(item.href).toBeNull();
+  });
+
   it("links primary assets only under the exact current-tag base", () => {
     const plannedBase = `${repoReleases}/download/${projectTag}`;
     const model = downloadModel({ [downloadBaseEnvVar]: `${plannedBase}/` });
@@ -47,7 +53,7 @@ describe("RunPage", () => {
         expect(screen.getAllByText(new RegExp(asset.sha256)).length).toBeGreaterThan(0);
       }
     }
-    expect(screen.getByRole("heading", { level: 1, name: "Contribute your results." })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Run a benchmark" })).toBeInTheDocument();
     expect(document.querySelector(`a[href*='download/${projectTag}/']`)).toBeNull();
     expect(document.querySelector(`a[href*='releases/tag/${projectTag}']`)).toBeNull();
     // Guided contract from the client brief: sweep sizes, one-time consent,

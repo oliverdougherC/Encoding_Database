@@ -32,7 +32,7 @@ function requestBody(key = crypto.randomBytes(32).toString('hex'), bytes = Buffe
     testClip: { suiteId: manifest.suiteId, suiteVersion: manifest.suiteVersion, clipKey: clip.id, sha256: clip.sha256 },
     recipe: { fingerprint: buildRecipeFingerprint(recipe).fingerprint, identity: recipe },
     environment: { fingerprint: buildEnvironmentFingerprint(environment).fingerprint, identity: environment },
-    preRunEnvironmentCheck: { overallValidity: { state: 'valid' }, environmentValidity: { state: 'valid' }, structuralValidity: { state: 'valid' } },
+    preRunEnvironmentCheck: { observation: crypto.randomUUID(), overallValidity: { state: 'valid' }, environmentValidity: { state: 'valid' }, structuralValidity: { state: 'valid' } },
     payloadHash: key, inputHash: clip.sha256, physicalSourceId: 'isolated-test-installation-0001', encodeTimerBoundary: 'ffmpeg-process-v1',
     sourceFrameCount: clip.media.frameCount, encodedFrameCount: clip.media.frameCount,
     sourceFps: 24, encodeWallTimeMs: 1000, encodeFps: clip.media.frameCount, realTimeRatio: clip.media.frameCount / 24,
@@ -128,13 +128,43 @@ test('operator middleware denies anonymous and binds configured credentials', as
 
 const databaseUrl = process.env.BACKEND_TEST_DATABASE_URL ? new URL(process.env.BACKEND_TEST_DATABASE_URL) : null;
 if (databaseUrl && process.env.BACKEND_TEST_TIMEZONE) databaseUrl.searchParams.set('options', `-c timezone=${process.env.BACKEND_TEST_TIMEZONE}`);
+test('rejected intake rolls back canonical metadata as well as the run', { skip: !databaseUrl }, async t => {
+  assert.match(new URL(databaseUrl).pathname, /encodingdb_backend$/);
+  const client = new PrismaClient({ datasources: { db: { url: databaseUrl.toString() } } });
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pg-intake-rollback-'));
+  t.after(async () => { await client.$disconnect(); await rm(root, { recursive: true, force: true }); });
+  await client.$executeRawUnsafe('TRUNCATE "BenchmarkRun", "BenchmarkProtocol", "TestClip", "Recipe", "Environment" CASCADE');
+  const config = mergeArtifactPipelineConfig({ autoAnalyzeOnUpload: false, storage: { rootDir: root, provider: 'localfs', bucket: null }, storageReserveBytes: 0, maxPendingArtifacts: 1, maxPendingAnalyses: 20 });
+  const persistence = createPrismaArtifactPipelinePersistence(client, config);
+  const service = new ArtifactPipelineService(persistence, { analyze: async () => { throw new Error('unused'); } }, config, manifest);
+  const counts = async () => Promise.all([client.benchmarkProtocol.count(), client.testClip.count(), client.recipe.count(), client.environment.count(), client.benchmarkRun.count(), client.artifact.count()]);
+  const body = requestBody();
+  await assert.rejects(service.createRun({ ...body, inputHash: '0'.repeat(64) }), /inputHash/);
+  assert.deepEqual(await counts(), [0, 0, 0, 0, 0, 0], 'invalid input must not bootstrap persistent metadata');
+  await service.createRun(body);
+  const admittedCounts = await counts();
+  const next = requestBody();
+  next.recipe.identity.preset = 'fresh-rejected-recipe';
+  next.recipe.fingerprint = buildRecipeFingerprint(next.recipe.identity).fingerprint;
+  next.environment.identity.cpuModel = 'fresh-rejected-environment';
+  next.environment.fingerprint = buildEnvironmentFingerprint(next.environment.identity).fingerprint;
+  await assert.rejects(service.createRun(next), /backlog capacity/);
+  assert.deepEqual(await counts(), admittedCounts, 'capacity rejection must not commit attacker-controlled recipe/environment rows');
+  const invalidEnvironment = requestBody();
+  invalidEnvironment.recipe.identity.preset = 'recipe-with-invalid-environment';
+  invalidEnvironment.recipe.fingerprint = buildRecipeFingerprint(invalidEnvironment.recipe.identity).fingerprint;
+  invalidEnvironment.environment.fingerprint = '0'.repeat(64);
+  await assert.rejects(service.createRun(invalidEnvironment), /Environment fingerprint/);
+  assert.deepEqual(await counts(), admittedCounts, 'a later identity failure must roll back earlier metadata writes');
+});
+
 test('PostgreSQL admission, upload slots, monotonic retries, lease fencing and durable recovery', { skip: !databaseUrl }, async t => {
   const client = new PrismaClient({ datasources: { db: { url: databaseUrl.toString() } } });
   const replica = new PrismaClient({ datasources: { db: { url: databaseUrl.toString() } } });
   if (process.env.BACKEND_TEST_TIMEZONE) assert.equal((await client.$queryRawUnsafe('SHOW TimeZone'))[0].TimeZone, process.env.BACKEND_TEST_TIMEZONE);
   const root = await mkdtemp(path.join(os.tmpdir(), 'pg-backend-'));
   let backgroundService;
-  t.after(async () => { backgroundService?.stopBackgroundWork(); await client.$disconnect(); await replica.$disconnect(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await backgroundService?.stopBackgroundWork(); await client.$disconnect(); await replica.$disconnect(); await rm(root, { recursive: true, force: true }); });
   // This file requires its own migrated isolated DB, never the application DATABASE_URL.
   assert.match(new URL(databaseUrl).pathname, /encodingdb_backend$/);
   await client.$executeRawUnsafe('TRUNCATE "BenchmarkRun", "BenchmarkProtocol", "TestClip", "Recipe", "Environment" CASCADE');
@@ -150,6 +180,8 @@ test('PostgreSQL admission, upload slots, monotonic retries, lease fencing and d
   assert.equal(new Set(same.map(x => x.bundle.run.id)).size, 1);
   assert.equal(same.filter(x => x.created).length, 1);
   await assert.rejects(service.createRun({ ...body, physicalSourceId: 'different-source-0001' }), /Idempotency key conflicts/);
+  await assert.rejects(service.createRun({ ...body, payloadHash: 'e'.repeat(64) }), /another idempotency key/);
+  assert.equal(await client.benchmarkRun.count(), 1);
   const first = same[0].bundle;
   const created = await client.benchmarkRun.findUnique({ where: { id: first.run.id }, include: { artifacts: true } });
   assert.ok(Math.abs(Date.now() - created.createdAt.getTime()) < 2000, 'run chronology is UTC in every session timezone');
@@ -288,7 +320,7 @@ test('PostgreSQL admission, upload slots, monotonic retries, lease fencing and d
   }
   assert.equal(calls, 1);
   assert.equal((await slowService.getBundle(slowRun.run.id, 'ENCODED')).qualityAnalyses[0].status, 'COMPLETE');
-  slowService.stopBackgroundWork();
+  await slowService.stopBackgroundWork();
   await client.artifact.updateMany({ where: { storageState: 'PENDING' }, data: { reservationExpiresAt: new Date(0) } });
   const pressureService = new ArtifactPipelineService(persistence, {}, { ...config, storageQuotaBytes: 1 }, manifest);
   const quotaBody = requestBody();
@@ -415,7 +447,7 @@ test('PostgreSQL admission, upload slots, monotonic retries, lease fencing and d
   assert.equal(rejected.qualityAnalyses[0].status, 'FAILED');
   assert.match(rejected.qualityAnalyses[0].lastError, /frame count|frame rate|duration/);
   assert.equal((await readFile(rejected.artifact.storageUrl)).equals(malformedBytes), true, 'poison media remains available as exact evidence');
-  actualWorker.stopBackgroundWork();
+  await actualWorker.stopBackgroundWork();
   await client.artifact.updateMany({ where: { storageState: 'PENDING' }, data: { reservationExpiresAt: new Date(0) } });
   let entered, resumePhase, phaseDone;
   const phaseReady = new Promise(resolve => { entered = resolve; });
@@ -431,9 +463,9 @@ test('PostgreSQL admission, upload slots, monotonic retries, lease fencing and d
   const pausedRun = (await pausedWorker.createRun(requestBody())).bundle;
   await pausedWorker.authorizeUpload('test', pausedRun.run.id, 'ENCODED', { sha256: body.artifact.sha256, byteSize: body.artifact.byteSize });
   await phaseReady;
-  pausedWorker.stopBackgroundWork(); stopNativeProcesses(); resumePhase();
+  const pausedStop = pausedWorker.stopBackgroundWork(); stopNativeProcesses(); resumePhase();
   await phaseFinished;
-  await new Promise(resolve => setTimeout(resolve, 80));
+  await pausedStop;
   assert.equal(await stat(forbiddenOutput).catch(() => null), null, 'shutdown cancels native phases that have not spawned yet');
   assert.notEqual((await pausedWorker.getBundle(pausedRun.run.id, 'ENCODED')).qualityAnalyses[0].status, 'COMPLETE');
   let claimReady, releaseClaim;
@@ -450,9 +482,12 @@ test('PostgreSQL admission, upload slots, monotonic retries, lease fencing and d
   const stoppedRun = (await stoppingWorker.createRun(requestBody())).bundle;
   await stoppingWorker.authorizeUpload('test', stoppedRun.run.id, 'ENCODED', { sha256: body.artifact.sha256, byteSize: body.artifact.byteSize });
   await claimStarted;
-  stoppingWorker.stopBackgroundWork(); releaseClaim();
-  await new Promise(resolve => setTimeout(resolve, 100));
+  const pendingStop = stoppingWorker.stopBackgroundWork(); releaseClaim();
+  await pendingStop;
   assert.equal(launches, 0, 'an awaited claim cannot launch analysis after stop');
+  const stoppedAnalysis = (await stoppingWorker.getBundle(stoppedRun.run.id, 'ENCODED')).qualityAnalyses[0];
+  assert.equal(stoppedAnalysis.leaseToken, null, 'stop completion includes releasing a late claim lease');
+  assert.match(stoppedAnalysis.lastError, /stopped before analysis launch/);
 
 
 

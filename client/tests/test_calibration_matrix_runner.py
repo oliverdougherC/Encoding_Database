@@ -41,6 +41,10 @@ for index in range(2):
 '''
 
 
+requires_posix_runner = unittest.skipUnless(
+    os.name == "posix", "macOS/Linux matrix execution requires inherited file descriptors")
+
+
 class MatrixRunnerTests(unittest.TestCase):
     def setUp(self):
         self.state = tempfile.TemporaryDirectory()
@@ -107,6 +111,16 @@ class MatrixRunnerTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)['status'], 'PLAN_ONLY_UNEXECUTED')
             self.assertFalse((Path(tmp)/'output').exists())
 
+    @unittest.skipIf(os.name == "posix", "POSIX supports inherited runner locks")
+    def test_unsupported_runner_refuses_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.setup_fixture(tmp) + ['--execute']
+            with mock.patch.object(runner, "execute") as execute:
+                self.assertEqual(runner.main(args), 6)
+                execute.assert_not_called()
+            self.assertFalse((Path(tmp)/'output').exists())
+
+    @requires_posix_runner
     def test_fake_crash_resume_completed_skip_and_upload_backoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute']
@@ -130,6 +144,7 @@ class MatrixRunnerTests(unittest.TestCase):
             self.assertNotIn('--no-submit', row['calls'][2]['command'])
             self.assertEqual(runner.main(args), 6)  # no timing after publication began
 
+    @requires_posix_runner
     def test_upload_requires_every_session_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute', '--phase', 'upload',
@@ -137,6 +152,7 @@ class MatrixRunnerTests(unittest.TestCase):
             self.assertEqual(runner.main(args), 6)
             self.assertFalse((Path(tmp)/'output'/'ledger.json').exists())
 
+    @requires_posix_runner
     def test_reject_client_drift_on_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute']
@@ -145,6 +161,7 @@ class MatrixRunnerTests(unittest.TestCase):
             fake.write_text(FAKE + '\n# changed binary\n')
             self.assertEqual(runner.main(args), 6)
 
+    @requires_posix_runner
     def test_root_lock_blocks_other_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             with runner.exclusive(Path(tmp)):
@@ -152,6 +169,7 @@ class MatrixRunnerTests(unittest.TestCase):
                     with runner.exclusive(Path(tmp)):
                         pass
 
+    @requires_posix_runner
     def test_different_output_roots_share_host_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute']
@@ -159,6 +177,7 @@ class MatrixRunnerTests(unittest.TestCase):
                 self.assertEqual(runner.main(args), 6)
             self.assertFalse((Path(tmp)/'output'/'ledger.json').exists())
 
+    @requires_posix_runner
     def test_child_keeps_host_lock_after_parent_closes_its_descriptor(self):
         with runner.exclusive(Path(self.state.name), 'measurement.lock') as lock:
             child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'], pass_fds=(lock.fileno(),))
@@ -183,6 +202,7 @@ class MatrixRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'upload staging'):
                     runner.storage_allowance(root, queue, 20, 10, 1, staging_bytes=10*runner.MIB)
 
+    @requires_posix_runner
     def test_terminal_upload_and_failed_timing_are_not_retried(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute']
@@ -205,6 +225,7 @@ class MatrixRunnerTests(unittest.TestCase):
             row = next(iter(runner.read(Path(tmp)/'output'/'ledger.json')['cells'].values()))
             self.assertEqual(len(row['calls']), 1)
 
+    @requires_posix_runner
     def test_completed_unstable_cell_uploads_once_and_pins_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute']
@@ -218,6 +239,7 @@ class MatrixRunnerTests(unittest.TestCase):
             self.assertEqual(len(row['calls']), 3)
             self.assertEqual(runner.main(upload[:-1] + ['http://different.invalid']), 6)
 
+    @requires_posix_runner
     def test_child_clears_only_protocol_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.setup_fixture(tmp) + ['--execute']

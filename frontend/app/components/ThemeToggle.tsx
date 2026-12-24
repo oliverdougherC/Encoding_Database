@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { Sun, Moon } from "lucide-react";
 import styles from "./ThemeToggle.module.css";
 
 export default function ThemeToggle({ className = "" }: { className?: string }) {
@@ -43,7 +44,7 @@ export default function ThemeToggle({ className = "" }: { className?: string }) 
       aria-label={theme ? `Switch to ${theme === "light" ? "dark" : "light"} mode` : "Toggle theme"}
       title={theme ? `Switch to ${theme === "light" ? "dark" : "light"} mode` : "Toggle theme"}
     >
-      <span className={styles.icon} aria-hidden="true">{theme === "dark" ? "\u2600" : "\u263E"}</span>
+      <span className={styles.icon} aria-hidden="true">{theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}</span>
       <span className={styles.label}>{theme === "dark" ? "Light" : "Dark"}</span>
     </button>
   );

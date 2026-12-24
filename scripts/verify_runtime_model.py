@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from client.ffmpeg import canonical_quality_filter
+from client.ffmpeg import canonical_quality_filter, compute_vmaf_metrics
 
 
 def sha256(path):
@@ -80,7 +80,15 @@ def main():
     run([ffmpeg, '-hide_banner', '-i', 'encoded.mp4', '-i', str(reference), '-lavfi', graph, '-f', 'null', '-'], 'model')
     metrics = json.loads((output / 'metrics.json').read_text())
     mean = validate_metrics(metrics, expected)
-    report = {'status': 'passed', 'referenceSha256': sha256(reference), 'modelSha256': model_manifest['sha256'], 'encodedSha256': sha256(output / 'encoded.mp4'), 'frameCount': expected, 'vmafMean': mean, 'frozenQuickReference': args.reference is None, 'filterGraph': graph}
+    # Exercise the same staged paths and JSON parsing used by the desktop
+    # client. A successful standalone FFmpeg invocation cannot check these.
+    os.environ["FFMPEG_EXE"] = shutil.which(ffmpeg) or ffmpeg
+    os.environ["FFPROBE_EXE"] = shutil.which(ffprobe) or ffprobe
+    client_metrics = compute_vmaf_metrics(str(reference), str(output / "encoded.mp4"))
+    if (client_metrics.get("vmafFrameCount") != expected
+            or not math.isclose(client_metrics.get("vmafMean", math.nan), mean, rel_tol=0, abs_tol=1e-6)):
+        raise ValueError("Desktop VMAF result differs from the standalone model check")
+    report = {'status': 'passed', 'clientVmafMean': client_metrics["vmafMean"], 'referenceSha256': sha256(reference), 'modelSha256': model_manifest['sha256'], 'encodedSha256': sha256(output / 'encoded.mp4'), 'frameCount': expected, 'vmafMean': mean, 'frozenQuickReference': args.reference is None, 'filterGraph': graph}
     (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report))
 

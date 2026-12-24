@@ -18,12 +18,14 @@ import routes, {
   parseSkipParam,
   parseTakeParam,
   runSubmitTransactionWithRetry,
+  loadCanonicalLeaderboardSelectors,
   SORT_WHITELIST,
 } from '../dist/routes.js';
 import {
   buildPublicCorpusRows,
   buildPublicCorpusOrderBy,
   buildPublicCorpusWhere,
+  getPublicReferenceContextVersions,
 } from '../dist/v7/corpus.js';
 import { prisma } from '../dist/db.js';
 import {
@@ -66,6 +68,32 @@ async function startTestServer() {
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   return { server, baseUrl };
 }
+
+test('public filters require scalar values and known corpus sorts', async (t) => {
+  const { server, baseUrl } = await startTestServer();
+  t.after(() => server.close());
+  for (const path of ['/corpus?search=a&search=b', '/query?limit=1&limit=2',
+    '/analytics/leaderboards?workloadId=a&workloadId=b', '/corpus?sort=toString']) {
+    const result = await fetch(baseUrl + path);
+    assert.equal(result.status, 400, path);
+  }
+});
+
+test('legacy notes cannot insert invalid numeric telemetry', async (t) => {
+  const { server, baseUrl } = await startTestServer();
+  t.after(() => server.close());
+  for (const telemetry of [{ gpuUtilAvg: 101 }, { batteryPercentStart: 101 },
+    { sampleCount: -1 }, { monitorDurationMs: -2 }, { cpuSampleCount: 1.5 }]) {
+    const result = await fetch(baseUrl + '/submit', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cpuModel: 'Example CPU', os: 'Linux', ramGB: 8,
+        codec: 'h264', preset: 'medium', fps: 30, fileSizeBytes: 50000,
+        notes: 'telemetry=' + JSON.stringify(telemetry) }),
+    });
+    assert.equal(result.status, 400);
+    assert.equal((await result.json()).error, 'Invalid telemetry in notes');
+  }
+});
 
 after(async () => {
   // Ensure Prisma doesn't keep the event loop alive in unit tests
@@ -907,6 +935,31 @@ function makeBenchmarkRunRow(overrides = {}) {
   };
 }
 
+test('public corpus reports the selected release analysis version under an unchanged v2 protocol worker', () => {
+  const protocolWorker = 'authoritative-analysis/v2';
+  const releaseWorker = 'authoritative-analysis/v2+backend-hardening-20261020';
+  const older = makeBenchmarkRunRow();
+  older.benchmarkProtocol.protocolVersion = '7.1';
+  older.benchmarkProtocol.metricWorkerVersion = protocolWorker;
+  older.qualityAnalyses[0].analysisWorkerVersion = protocolWorker;
+  const newest = structuredClone(older);
+  newest.id = 'benchmark-run-release';
+  newest.createdAt = new Date('2026-08-13T00:00:00Z');
+  newest.artifacts[0].id = 'artifact-release';
+  newest.artifacts[0].benchmarkRunId = newest.id;
+  newest.qualityAnalyses[0] = { ...newest.qualityAnalyses[0], id: 'analysis-original-v2', benchmarkRunId: newest.id,
+    artifactId: newest.artifacts[0].id, createdAt: newest.createdAt };
+  newest.qualityAnalyses.push({ ...newest.qualityAnalyses[0], id: 'analysis-release',
+    createdAt: new Date('2026-08-14T00:00:00Z'), analysisWorkerVersion: releaseWorker });
+  for (const runs of [[older, newest], [newest, older]]) {
+    const [row] = buildPublicCorpusRows({ runs, publicReferenceContextVersions: new Set() });
+    assert.equal(row.versions.benchmarkProtocolVersion, '7.1');
+    assert.equal(newest.benchmarkProtocol.metricWorkerVersion, protocolWorker);
+    assert.equal(row.versions.analysisWorkerVersion, releaseWorker,
+      'report the selected analysis for the representative run, regardless of input order or protocol bootstrap version');
+  }
+});
+
 test('parseAnalyticsFilters defaults to the canonical comparison slice', () => {
   const filters = parseAnalyticsFilters({});
   assert.deepEqual(filters, {
@@ -949,8 +1002,13 @@ test('GET /analytics/leaderboards uses canonical derived results and an exact im
   }
 
   const originalDerivedFindMany = prisma.derivedResult.findMany;
+  const originalTransaction = prisma.$transaction;
+  const publicContexts = getPublicReferenceContextVersions();
+  publicContexts.add('reference-frontier-v1');
+  publicContexts.add('reference-frontier-future');
   const originalBenchmarkFindMany = prisma.benchmark.findMany;
   let benchmarkCalls = 0;
+  let certificateIds = null;
 
   const canonicalRows = [
     makeDerivedResultRow(),
@@ -1016,13 +1074,41 @@ test('GET /analytics/leaderboards uses canonical derived results and an exact im
       },
     }),
   ];
-  prisma.derivedResult.findMany = async () => canonicalRows;
+  prisma.derivedResult.findMany = async ({ where }) => canonicalRows.filter(row =>
+    (!where.environmentId || row.environmentId === where.environmentId)
+    && (!where.environment?.fingerprint || row.environment.fingerprint === where.environment.fingerprint)
+    && (!where.scoreContextId || row.scoreContextId === where.scoreContextId));
+  const metadataRows = (args, key) => {
+    assert.equal(args.take, 500);
+    assert.equal(args.where.derivedResults.some.environmentId, undefined, 'selectors must remain independent of selected environment');
+    assert.equal(args.where.derivedResults.some.scoreContextId, undefined, 'selectors must remain independent of selected context');
+    assert.equal(args.select.plTotal, undefined, 'selector metadata does not select scores');
+    assert.ok(args.where.derivedResults.some.scoreContext.contextVersion.in.includes('reference-frontier-v1'));
+    return Array.from(new Map(canonicalRows.map(row => [row[key].id, row[key]])).values());
+  };
+  prisma.$transaction = async (callback, options) => {
+    assert.equal(options.isolationLevel, 'RepeatableRead');
+    return callback({
+      derivedResult: prisma.derivedResult,
+      environment: { findMany: async args => metadataRows(args, 'environment') },
+      scoreContext: { findMany: async args => metadataRows(args, 'scoreContext') },
+      $executeRaw: async () => 1,
+      $queryRaw: async (sql) => {
+        assert.match(sql.sql, /DerivedResultGroupDependency/);
+        assert.match(sql.sql, /qualifiedMembershipHash/);
+        return canonicalRows.filter(row => certificateIds === null || certificateIds.includes(row.id)).map(row => ({ id: row.id }));
+      },
+    });
+  };
   prisma.benchmark.findMany = async () => {
     benchmarkCalls += 1;
     return [makeBenchmarkRow({ encoderName: 'legacy_benchmark_only' })];
   };
   t.after(() => {
     prisma.derivedResult.findMany = originalDerivedFindMany;
+    prisma.$transaction = originalTransaction;
+    publicContexts.delete('reference-frontier-v1');
+    publicContexts.delete('reference-frontier-future');
     prisma.benchmark.findMany = originalBenchmarkFindMany;
   });
 
@@ -1087,6 +1173,23 @@ test('GET /analytics/leaderboards uses canonical derived results and an exact im
     assert.equal(invariant.recommendation.rowId, data.recommendation.rowId);
     assert.deepEqual(invariant.rows.map((row) => row.rowId), data.rows.map((row) => row.rowId));
     assert.deepEqual(invariant.rows.map((row) => row.plScore), data.rows.map((row) => row.plScore));
+    assert.deepEqual(invariant.environmentScope.available.map(row => row.environmentId).sort(),
+      ['environment-1', 'environment-2', 'environment-unrelated'], 'selecting one environment must preserve alternatives');
+    assert.deepEqual(invariant.contextScope.available.map(row => row.scoreContextId).sort(),
+      ['score-context-1', 'score-context-future'], 'selecting one context must preserve alternatives');
+    assert.ok(invariant.environmentScope.available.every(row => !('plScore' in row) && !('plTotal' in row)));
+    assert.ok(invariant.contextScope.available.every(row => !('plScore' in row) && !('plTotal' in row)));
+    const switchedRes = await fetch(`${baseUrl}/analytics/leaderboards?environmentId=environment-1&scoreContextId=score-context-1`);
+    assert.equal(switchedRes.status, 200);
+    const switched = await switchedRes.json();
+    assert.deepEqual(switched.rows.map(row => row.rowId), ['derived-1']);
+    assert.equal(switched.environmentScope.available.length, 3);
+    assert.equal(switched.contextScope.available.length, 2);
+    const switchedContextRes = await fetch(`${baseUrl}/analytics/leaderboards?environmentId=environment-2&scoreContextId=score-context-future`);
+    assert.equal(switchedContextRes.status, 200);
+    const switchedContext = await switchedContextRes.json();
+    assert.deepEqual(switchedContext.rows.map(row => row.rowId), ['derived-future-context']);
+    assert.equal(switchedContext.contextScope.available.length, 2);
 
     const constrainedRes = await fetch(`${baseUrl}/analytics/leaderboards?contentClass=action&resolution=720p&environmentId=environment-2&scoreContextId=score-context-1&fitMode=quality&minimumQuality=99`);
     assert.equal(constrainedRes.status, 200);
@@ -1104,9 +1207,77 @@ test('GET /analytics/leaderboards uses canonical derived results and an exact im
       'score-context-future',
     ]);
     assert.match(ambiguousContext.recommendation.reason, /immutable score context/);
+    for (const endpoint of ['hardware', 'encoders']) {
+      const before = await fetch(`${baseUrl}/analytics/${endpoint}?environmentId=environment-2`);
+      assert.equal(before.status, 200);
+      assert.ok((await before.json()).length > 0);
+    }
+    certificateIds = [];
+    const suspended = await fetch(`${baseUrl}/analytics/leaderboards?contentClass=action&resolution=720p&crf=24&environmentId=environment-2&scoreContextId=score-context-1`);
+    assert.equal(suspended.status, 200);
+    assert.deepEqual((await suspended.json()).rows, [], 'same request rechecks certificates after sibling/reanalysis invalidation');
+    for (const endpoint of ['hardware', 'encoders']) {
+      const after = await fetch(`${baseUrl}/analytics/${endpoint}?environmentId=environment-2`);
+      assert.equal(after.status, 200);
+      assert.deepEqual(await after.json(), [], `${endpoint} cannot reuse a cached suspended score`);
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('leaderboard selector metadata stays bounded and retains selected public identities beyond its catalog limit', async () => {
+  const base = makeDerivedResultRow();
+  const environments = Array.from({ length: 500 }, (_, index) => ({ ...base.environment,
+    id: `environment-${index}`, fingerprint: `fingerprint-${index}` }));
+  const contexts = Array.from({ length: 500 }, (_, index) => ({ ...base.scoreContext,
+    id: `context-${index}`, contextVersion: 'public-catalog' }));
+  const selectedEnvironment = { ...base.environment, id: 'selected-environment', fingerprint: 'selected-fingerprint' };
+  const selectedContext = { ...base.scoreContext, id: 'selected-context', contextVersion: 'public-catalog' };
+  const client = { $transaction: async (callback, options) => {
+    assert.equal(options.isolationLevel, 'RepeatableRead');
+    return callback({
+      $executeRaw: async () => 1,
+      environment: {
+        findMany: async args => {
+          assert.equal(args.take, 500);
+          assert.equal(args.select.canonicalJson, undefined);
+          assert.equal(args.where.id, undefined);
+          assert.equal(args.where.derivedResults.some.environmentId, undefined);
+          return [...environments];
+        },
+        findFirst: async args => {
+          assert.equal(args.where.id, selectedEnvironment.id);
+          assert.equal(args.where.fingerprint, selectedEnvironment.fingerprint);
+          assert.deepEqual(args.where.derivedResults.some.scoreContext.contextVersion.in, ['public-catalog']);
+          return selectedEnvironment;
+        },
+      },
+      scoreContext: {
+        findMany: async args => {
+          assert.equal(args.take, 500);
+          assert.equal(args.select.derivedResults, undefined);
+          assert.equal(args.where.id, undefined);
+          assert.deepEqual(args.where.contextVersion.in, ['public-catalog']);
+          return [...contexts];
+        },
+        findFirst: async args => {
+          assert.equal(args.where.id, selectedContext.id);
+          assert.deepEqual(args.where.contextVersion.in, ['public-catalog']);
+          return selectedContext;
+        },
+      },
+    });
+  } };
+  const selectors = await loadCanonicalLeaderboardSelectors(parseAnalyticsFilters({ workloadId: 'mixed-1080p',
+    environmentId: selectedEnvironment.id, environmentFingerprint: selectedEnvironment.fingerprint,
+    scoreContextId: selectedContext.id }), client, new Set(['public-catalog']));
+  assert.equal(selectors.environments.length, 500);
+  assert.equal(selectors.contexts.length, 500);
+  assert.ok(selectors.environments.some(row => row.environmentId === selectedEnvironment.id));
+  assert.ok(selectors.contexts.some(row => row.scoreContextId === selectedContext.id));
+  assert.ok(selectors.environments.every(row => !('plTotal' in row) && !('plScore' in row)));
+  assert.ok(selectors.contexts.every(row => !('plTotal' in row) && !('plScore' in row)));
 });
 
 test('GET /analytics/leaderboards returns an empty canonical payload when only legacy benchmark rows exist', async (t) => {

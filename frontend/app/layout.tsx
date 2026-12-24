@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "katex/dist/katex.min.css";
+import "@fontsource-variable/inter/index.css";
 import "./globals.css";
 import AppShell from "./components/AppShell";
 import { HOME_DESCRIPTION, HOME_TITLE, SITE_URL } from "./lib/seo";

@@ -391,14 +391,14 @@ class SpoolTests(unittest.TestCase):
     def test_publication_defers_to_a_measuring_collector(self) -> None:
         # C11, collector-first order: while measurement.lock is held, both new
         # staging and replay must defer (recoverable pause), never upload.
-        import fcntl
+        from client.spool import _lock_file
         with tempfile.TemporaryDirectory() as queue_dir:
             source_path = os.path.join(queue_dir, "artifact.mp4")
             with open(source_path, "wb") as handle:
                 handle.write(b"test")
             payload = self._authoritative_payload(source_path)
             with open(os.path.join(queue_dir, "measurement.lock"), "a+b") as held:
-                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_file(held, exclusive=True)
                 with self.assertRaisesRegex(OSError, "publication defers"):
                     spool_payload(queue_dir, payload, max_storage_mb=2048)
                 with self.assertRaisesRegex(OSError, "publication defers"):
@@ -413,10 +413,10 @@ class SpoolTests(unittest.TestCase):
         # C11 reverse order: a publisher holding publication.lock blocks the next
         # collection; releasing it lets the collector proceed.
         from client import main as client_main
-        import fcntl
+        from client.spool import _lock_file
         with tempfile.TemporaryDirectory() as queue_dir:
             with open(os.path.join(queue_dir, "publication.lock"), "a+b") as held:
-                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_file(held, exclusive=True)
                 events = []
                 rc = client_main.active_collection_guard(queue_dir, lambda event: events.append(event))
                 self.assertEqual(rc, 6)
@@ -575,48 +575,70 @@ class HostPhaseExclusionTests(unittest.TestCase):
             finally:
                 publisher.__exit__(None, None, None)
 
+    @unittest.skipUnless(os.name == "nt", "Windows byte-range lock interoperability")
+    def test_native_host_lock_excludes_existing_windows_clients(self):
+        import msvcrt
+        from client.spool import host_phase_busy, host_phase_hold, SpoolCapacityError
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"ENCODINGDB_HOST_PHASE_DIR": tmp}):
+            with open(os.path.join(tmp, "phase.lock"), "w+b") as legacy:
+                legacy.write(b"0")
+                legacy.seek(0)
+                msvcrt.locking(legacy.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    self.assertTrue(host_phase_busy())
+                    with self.assertRaises(SpoolCapacityError):
+                        with host_phase_hold("publication"):
+                            self.fail("publisher entered a legacy measurement")
+                finally:
+                    msvcrt.locking(legacy.fileno(), msvcrt.LK_UNLCK, 1)
+                with host_phase_hold("publication"):
+                    with self.assertRaises(PermissionError):
+                        msvcrt.locking(legacy.fileno(), msvcrt.LK_NBLCK, 1)
+                self.assertFalse(host_phase_busy())
+
     def test_crashed_owner_releases_host_phase_for_reopen(self) -> None:
-        import signal
         import subprocess
         from client.spool import host_phase_busy, host_phase_hold
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = self._phase_dir_like(tmp)
             env = dict(os.environ, ENCODINGDB_HOST_PHASE_DIR=phase_dir)
+            # The Windows venv may launch a second process. Make the actual
+            # lock owner exit abruptly, bypassing Python's context cleanup.
             script = (
-                "import os, fcntl, time\n"
-                "path = os.path.join(os.environ['ENCODINGDB_HOST_PHASE_DIR'], 'phase.lock')\n"
-                "handle = open(path, 'a+b')\n"
-                "fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+                "import os, sys\n"
+                "from client.spool import host_phase_hold\n"
+                "hold = host_phase_hold('measurement')\n"
+                "hold.__enter__()\n"
                 "print('HELD', flush=True)\n"
-                "time.sleep(30)\n")
-            proc = subprocess.Popen([sys.executable, "-c", script], env=env,
-                                    stdout=subprocess.PIPE, text=True)
-            try:
-                self.assertEqual(proc.stdout.readline().strip(), "HELD")
-                with mock.patch.dict(os.environ, {"ENCODINGDB_HOST_PHASE_DIR": phase_dir}):
-                    self.assertTrue(host_phase_busy())
-                    os.kill(proc.pid, signal.SIGKILL)
-                    proc.wait(5)
-                    self.assertFalse(host_phase_busy(),
-                                     "kernel must release a crashed owner's phase lock")
-                    with host_phase_hold("measurement") as acquired:
-                        self.assertTrue(acquired)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(5)
+                "sys.stdin.readline()\n"
+                "os._exit(23)\n")
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            with subprocess.Popen([sys.executable, "-c", script], cwd=root, env=env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "HELD")
+                    with mock.patch.dict(os.environ, {"ENCODINGDB_HOST_PHASE_DIR": phase_dir}):
+                        self.assertTrue(host_phase_busy())
+                        proc.communicate("crash\n", timeout=5)
+                        self.assertEqual(proc.returncode, 23)
+                        self.assertFalse(host_phase_busy(),
+                                         "kernel must release a crashed owner's phase lock")
+                        with host_phase_hold("measurement") as acquired:
+                            self.assertTrue(acquired)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
     def test_uninspectable_host_phase_lock_fails_closed(self) -> None:
         from client.spool import SpoolCapacityError, host_phase_busy
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = self._phase_dir_like(tmp)
-            os.chmod(phase_dir, 0o000)
-            try:
-                with mock.patch.dict(os.environ, {"ENCODINGDB_HOST_PHASE_DIR": phase_dir}):
-                    with self.assertRaises(SpoolCapacityError):
-                        host_phase_busy()
-            finally:
-                os.chmod(phase_dir, 0o755)
+            # A directory at the lock path fails on Windows and elevated POSIX.
+            os.mkdir(os.path.join(phase_dir, "phase.lock"))
+            with mock.patch.dict(os.environ, {"ENCODINGDB_HOST_PHASE_DIR": phase_dir}):
+                with self.assertRaises(SpoolCapacityError):
+                    host_phase_busy()
 
 
 if __name__ == "__main__":

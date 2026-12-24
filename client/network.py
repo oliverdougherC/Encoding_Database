@@ -11,7 +11,7 @@ import threading
 import time
 import warnings
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from . import config
 
@@ -372,6 +372,27 @@ def _bounded_wait(seconds: float, cancel_event: Optional[Any], deadline: Optiona
     _check_transaction(cancel_event, deadline, phase, bound)
 
 
+def _submit_redirect(url: str, location: str, status: int) -> str:
+    """Only resend a contribution to the original origin, preserving POST."""
+    def origin(value: str):
+        parts = urlsplit(value)
+        if (parts.scheme not in ("https", "http") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or "\\" in value or any(ord(c) < 32 for c in value)):
+            raise ValueError
+        port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+        return parts.scheme, parts.hostname, port
+
+    try:
+        if status in (307, 308) and location.strip():
+            target = urljoin(url, location)
+            if origin(url) == origin(target):
+                return target
+    except ValueError:
+        pass
+    raise SubmitError("Refused submission redirect", retryable=False, status_code=status)
+
+
 def _get_submit_token_headers(requests: Any, base_url: str, *,
                               cancel_event: Optional[Any] = None,
                               deadline: Optional[float] = None) -> Dict[str, str]:
@@ -393,7 +414,12 @@ def _get_submit_token_headers(requests: Any, base_url: str, *,
             try:
                 remaining = _remaining_seconds(deadline)
                 timeout = 10 if remaining is None else max(0.1, min(10.0, remaining))
-                response = requests.get(endpoint, timeout=timeout, verify=config.REQUESTS_VERIFY)
+                response = _run_cancellable(
+                    lambda endpoint=endpoint: requests.get(
+                        endpoint, timeout=timeout, verify=config.REQUESTS_VERIFY,
+                        allow_redirects=False, stream=True),
+                    phase="token fetch", cancel_event=cancel_event, deadline=deadline,
+                    bound_seconds=timeout)
                 if response.status_code == 200:
                     token_resp = response
                     break
@@ -406,9 +432,10 @@ def _get_submit_token_headers(requests: Any, base_url: str, *,
             return headers
 
         try:
-            token_data = token_resp.json() or {}
+            token_data = json.loads(_read_response_body(
+                requests, token_resp, cancel_event, deadline, max_bytes=8192))
         finally:
-            token_resp.close()
+            _close_unread_response(token_resp)
         token = str(token_data.get('token') or '')
         if not re.fullmatch(r"[0-9a-f]{32}", token):
             return headers
@@ -422,6 +449,8 @@ def _get_submit_token_headers(requests: Any, base_url: str, *,
         if difficulty <= 0:
             return headers
 
+        if difficulty > 64:
+            return {}
         prefix = '0' * difficulty
         nonce = 0
         max_iters = 500000
@@ -539,47 +568,65 @@ def _read_response_body(requests: Any, response: Any, cancel_event: Optional[Any
             record.done.set()
             _unregister_worker(record)
             raise
-    chunks: List[bytes] = []
-    total = 0
-    overshoot = 0
+
+    def consume() -> str:
+        chunks: List[bytes] = []
+        total = 0
+        overshoot = 0
+        try:
+            # R04: hard consumed-byte cap. Request exactly the remaining budget so
+            # a compliant producer never reads past it, and stop consuming the
+            # moment the cap is crossed even if a producer yields more than asked.
+            iterator = iter(response.iter_content(chunk_size=max(1, max_bytes)))
+            while total < max_bytes:
+                if state["cancelled"] or state["deadline"]:
+                    break
+                try:
+                    chunk = next(iterator)
+                except StopIteration:
+                    break
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    overshoot = total - max_bytes
+                    chunk = chunk[:max_bytes - (total - len(chunk))]
+                chunks.append(bytes(chunk))
+        except Exception:
+            pass
+        finally:
+            done.set()
+            if not (state["cancelled"] or state["deadline"]):
+                _close()
+        text = b"".join(chunks).decode("utf-8", "replace")
+        if overshoot:
+            text += f"...[truncated {overshoot} bytes]"
+        return text
+
     try:
-        # R04: hard consumed-byte cap. Request exactly the remaining budget so
-        # a compliant producer never reads past it, and stop consuming the
-        # moment the cap is crossed even if a producer yields more than asked.
-        iterator = iter(response.iter_content(chunk_size=max(1, max_bytes)))
-        while total < max_bytes:
-            if state["cancelled"]:
-                break
-            try:
-                chunk = next(iterator)
-            except StopIteration:
-                break
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > max_bytes:
-                overshoot = total - max_bytes
-                chunk = chunk[:max_bytes - (total - len(chunk))]
-            chunks.append(bytes(chunk))
-    except Exception:
-        pass
+        # On Windows a blocked socket read can outlast shutdown(). Keep both
+        # the reader and watcher in the phase until all their I/O finishes.
+        if os.name == "nt" and watcher is not None:
+            response._encodingdb_reader_owns_close = True
+            text = _run_cancellable(
+                consume, phase="response read", cancel_event=cancel_event,
+                deadline=deadline, bound_seconds=_remaining_seconds(deadline) or 0)
+        else:
+            text = consume()
     finally:
-        done.set()
-        _close()
         if watcher is not None:
             watcher.join(0.5)
     if state["cancelled"]:
         raise SubmissionCancelled("response read")
     if state["deadline"]:
         raise SubmitError("response read exceeded remaining deadline", retryable=True)
-    text = b"".join(chunks).decode("utf-8", "replace")
-    if overshoot:
-        text += f"...[truncated {overshoot} bytes]"
     return text
 
 
-
-
+def _close_unread_response(response: Any) -> None:
+    # Closing again on the caller can wait on the reader's buffered I/O lock.
+    if getattr(response, "_encodingdb_reader_owns_close", False) is not True:
+        response.close()
 
 
 def _bounded_error_body(requests: Any, response: Any, cancel_event: Optional[Any],
@@ -660,30 +707,31 @@ def submit(base_url: str, payload: Dict[str, Any], api_key: str = "", retries: i
             resp_for_close.append(r)
             if 300 <= r.status_code < 400:
                 loc = r.headers.get('Location') or r.headers.get('location')
-                if loc:
-                    redirect_url = urljoin(url, loc)
-                    redirect_headers = dict(base_headers)
-                    if use_token:
-                        redirect_headers.update(_get_submit_token_headers(requests, base_url,
-                                                                          cancel_event=cancel_event, deadline=deadline))
-                    if secret:
-                        import hmac
-                        redirect_ts = max(int(time.time()), last_hmac_timestamp + 1)
-                        last_hmac_timestamp = redirect_ts
-                        redirect_sig = hmac.new(secret.encode("utf-8"), f"{redirect_ts}.".encode("utf-8") + body.encode("utf-8"), hashlib.sha256).hexdigest()
-                        redirect_headers["x-signature"] = redirect_sig
-                        redirect_headers["x-timestamp"] = str(redirect_ts)
-                    _check_transaction(cancel_event, deadline, "submit redirect", transaction_seconds)
-                    prev = r
-                    r = _run_cancellable(
-                        lambda: requests.post(redirect_url, data=body, timeout=step_timeout(), headers=redirect_headers, verify=config.REQUESTS_VERIFY, allow_redirects=False, stream=True),
-                        phase="submit redirect", cancel_event=cancel_event, deadline=deadline,
-                        bound_seconds=transaction_seconds)
-                    try:
-                        prev.close()
-                    except Exception:
-                        pass
-                    resp_for_close.append(r)
+                redirect_url = _submit_redirect(url, loc or "", r.status_code)
+                redirect_headers = dict(base_headers)
+                if use_token:
+                    redirect_headers.update(_get_submit_token_headers(requests, base_url,
+                                                                      cancel_event=cancel_event, deadline=deadline))
+                if secret:
+                    import hmac
+                    redirect_ts = max(int(time.time()), last_hmac_timestamp + 1)
+                    last_hmac_timestamp = redirect_ts
+                    redirect_sig = hmac.new(secret.encode("utf-8"), f"{redirect_ts}.".encode("utf-8") + body.encode("utf-8"), hashlib.sha256).hexdigest()
+                    redirect_headers["x-signature"] = redirect_sig
+                    redirect_headers["x-timestamp"] = str(redirect_ts)
+                _check_transaction(cancel_event, deadline, "submit redirect", transaction_seconds)
+                prev = r
+                r = _run_cancellable(
+                    lambda: requests.post(redirect_url, data=body, timeout=step_timeout(), headers=redirect_headers, verify=config.REQUESTS_VERIFY, allow_redirects=False, stream=True),
+                    phase="submit redirect", cancel_event=cancel_event, deadline=deadline,
+                    bound_seconds=transaction_seconds)
+                try:
+                    prev.close()
+                except Exception:
+                    pass
+                resp_for_close.append(r)
+            if 300 <= r.status_code < 400:
+                raise SubmitError("Too many submission redirects", retryable=False, status_code=r.status_code)
             if r.status_code == 429:
                 # The server's own wait is decided from headers BEFORE the
                 # body: a hostile body must not erase retry_after (C08/R04).
@@ -765,7 +813,7 @@ def submit(base_url: str, payload: Dict[str, Any], api_key: str = "", retries: i
         finally:
             for resp in resp_for_close:
                 try:
-                    resp.close()
+                    _close_unread_response(resp)
                 except Exception:
                     pass
 

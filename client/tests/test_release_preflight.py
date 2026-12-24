@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from scripts import release_manifest_lib
+from _shell_tools import bash_path, install_python3
 
 
 class ReleasePreflightTests(unittest.TestCase):
@@ -19,7 +20,7 @@ class ReleasePreflightTests(unittest.TestCase):
             runtime = temporary / "runtime"
             runtime.mkdir()
             python = runtime / "python3"
-            python.write_text("#!/bin/sh\nprintf 'selected-runtime\\n'\n")
+            python.write_bytes(b"#!/bin/sh\nprintf 'selected-runtime\\n'\n")
             python.chmod(0o755)
             for relative, function in (("scripts/release_preflight.sh", "run_shell"), ("scripts/test.sh", "run_step")):
                 with self.subTest(script=relative):
@@ -27,11 +28,11 @@ class ReleasePreflightTests(unittest.TestCase):
                     helper = re.search(rf"^{function}\(\) \{{.*?^\}}", source, re.M | re.S)
                     self.assertIsNotNone(helper)
                     output = temporary / f"{function}.txt"
-                    command = f"python3 > {shlex.quote(str(output))}"
+                    command = f"python3 > {shlex.quote(output.as_posix())}"
                     invocation = f"{function} {shlex.quote(command)}" if function == "run_shell" else f"{function} runtime-check {shlex.quote(command)}"
                     harness = "\n".join([
-                        f"ROOT_DIR={shlex.quote(str(temporary))}",
-                        f"RUN_DIR={shlex.quote(str(temporary))}",
+                        f"ROOT_DIR={shlex.quote(temporary.as_posix())}",
+                        f"RUN_DIR={shlex.quote(temporary.as_posix())}",
                         "STEP_NAMES=()",
                         "log() { :; }",
                         "slugify() { printf runtime; }",
@@ -40,7 +41,7 @@ class ReleasePreflightTests(unittest.TestCase):
                         helper.group(0),
                         invocation,
                     ])
-                    result = subprocess.run([shutil.which("bash"), "-c", harness], env={**os.environ, "PATH": str(runtime) + os.pathsep + os.environ["PATH"]}, capture_output=True, text=True)
+                    result = subprocess.run([bash_path(), "-c", harness], env={**os.environ, "PATH": str(runtime) + os.pathsep + os.environ["PATH"]}, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(output.read_text(), "selected-runtime\n")
 
@@ -58,8 +59,8 @@ class ReleasePreflightTests(unittest.TestCase):
         payload = json.loads((release_manifest_lib.ROOT_DIR / "release.json").read_text(encoding="utf-8"))
 
         self.assertEqual(payload["suiteVersion"], "encodingdb-test-suite-v1")
-        self.assertEqual(payload["projectVersion"], "1.3.0-rc.10")
-        self.assertEqual(payload["releaseDate"], "2026-10-05")
+        self.assertEqual(payload["projectVersion"], "1.3.0-rc.11")
+        self.assertEqual(payload["releaseDate"], "2026-12-24")
         for tree in ("client", "server"):
             root = release_manifest_lib.ROOT_DIR / tree / "resources/test_suite_v1"
             status = json.loads((root / "finalization-status.json").read_text())
@@ -71,8 +72,8 @@ class ReleasePreflightTests(unittest.TestCase):
 
     def test_preflight_reports_every_requested_gate_and_retains_logs(self) -> None:
         script_path = release_manifest_lib.ROOT_DIR / "scripts" / "release_preflight.sh"
-        bash_path = shutil.which("bash")
-        self.assertIsNotNone(bash_path)
+        bash = bash_path()
+        self.assertIsNotNone(bash)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir)
@@ -84,7 +85,7 @@ class ReleasePreflightTests(unittest.TestCase):
             bin_dir = repo / "bin"
             bin_dir.mkdir()
 
-            (repo / "scripts" / "release_preflight.sh").write_text(script_path.read_text(encoding="utf-8"), encoding="utf-8")
+            (repo / "scripts" / "release_preflight.sh").write_text(script_path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
             (repo / "LICENSE").write_text("license\n", encoding="utf-8")
             (repo / "NOTICE").write_text("notice\n", encoding="utf-8")
             (repo / "README.md").write_text("EncodingDB release metadata test fixture\n", encoding="utf-8")
@@ -120,23 +121,31 @@ class ReleasePreflightTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            for command_name in ("bash", "dirname", "mktemp", "python3", "rg", "rm", "sed"):
-                target = shutil.which("grep" if command_name == "rg" else command_name)
-                self.assertIsNotNone(target, msg=f"{command_name} must be installed for this test")
-                os.symlink(target, bin_dir / command_name)
+            if os.name == "nt":
+                # Git Bash provides core utilities. Keep Docker off the fixture PATH.
+                install_python3(bin_dir)
+                (bin_dir / "rg").write_bytes(b'#!/bin/sh\nexec /usr/bin/grep "$@"\n')
+                tool_path = os.pathsep.join([str(bin_dir), str(Path(bash).parents[1] / "usr/bin")])
+            else:
+                for command_name in ("bash", "dirname", "mktemp", "python3", "rg", "rm", "sed"):
+                    target = shutil.which("grep" if command_name == "rg" else command_name)
+                    self.assertIsNotNone(target, msg=f"{command_name} must be installed for this test")
+                    os.symlink(target, bin_dir / command_name)
+                tool_path = str(bin_dir)
 
             result = subprocess.run(
                 [
-                    bash_path,
-                    str(repo / "scripts" / "release_preflight.sh"),
+                    bash,
+                    (repo / "scripts" / "release_preflight.sh").as_posix(),
                     "metadata",
                     "production-compose",
                     "final-suite",
                 ],
                 cwd=repo,
                 env={
-                    "PATH": str(bin_dir),
-                    "TMPDIR": str(repo / "tmp"),
+                    **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}),
+                    "PATH": tool_path,
+                    "TMPDIR": (repo / "tmp").as_posix(),
                 },
                 capture_output=True,
                 text=True,
@@ -162,6 +171,9 @@ class ReleasePreflightTests(unittest.TestCase):
                     break
             self.assertIsNotNone(log_dir)
             assert log_dir is not None
+            if os.name == "nt":
+                # MSYS prints its virtual path. TMPDIR is private to the fixture.
+                log_dir = repo / "tmp" / log_dir.name
             self.assertTrue(log_dir.is_dir())
             self.assertTrue((log_dir / "metadata.log").exists())
             self.assertTrue((log_dir / "production-compose.log").exists())

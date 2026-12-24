@@ -1,6 +1,7 @@
 import argparse
 from contextlib import ExitStack
 from types import SimpleNamespace
+import tempfile
 import unittest
 from unittest import mock
 
@@ -9,7 +10,9 @@ from client import main
 
 class QuickSummaryTests(unittest.TestCase):
     def exercise(self, no_submit, status='submitted'):
-        args = argparse.Namespace(codec='libx264', presets='fast', crf=24, base_url='https://example.invalid', api_key='', no_submit=no_submit, queue_dir='unused', retries=1, use_token=False, pause_on_exit=False)
+        queue = tempfile.TemporaryDirectory()
+        self.addCleanup(queue.cleanup)
+        args = argparse.Namespace(codec='libx264', presets='fast', crf=24, base_url='https://example.invalid', api_key='', no_submit=no_submit, queue_dir=queue.name, retries=1, use_token=False, pause_on_exit=False)
         clip = SimpleNamespace(path='reference.mkv', input_hash='a'*64, suite_version='test-suite', workload_id='test-clip', payload_content_class='action')
         hardware = SimpleNamespace(cpuModel='CPU', gpuModel='GPU', ramGB=16, os='test')
         events = []

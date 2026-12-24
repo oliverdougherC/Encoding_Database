@@ -16,8 +16,10 @@ from client import campaign, main, suite, runtime_lock
 
 class PreparationTests(unittest.TestCase):
     def args(self, **changes):
+        queue = tempfile.TemporaryDirectory()
+        self.addCleanup(queue.cleanup)
         values = dict(no_submit=False, submit=True, base_url='https://invalid.example',
-                      codec='libx264', campaign='quick', v7_suite_clip='', queue_dir='unused',
+                      codec='libx264', campaign='quick', v7_suite_clip='', queue_dir=queue.name,
                       resume_campaign='campaign-0123456789abcdef')
         values.update(changes)
         return argparse.Namespace(**values)

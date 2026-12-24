@@ -138,3 +138,11 @@ test('XPSNR parser accepts the pinned FFmpeg component/minimum summary', () => {
   assert.equal(parsed.value, 38.3661);
   assert.equal(parsed.provenance.averageToken, '38.3661');
 });
+
+test('XPSNR parser preserves perfect-match infinity provenance and a mixed finite minimum', () => {
+  const perfect = parseXpsnrReport('XPSNR y: inf u: inf v: inf (minimum: inf)', 'ffmpeg 7.1.1');
+  assert.equal(perfect.value, 100, 'use the same finite infinity representation as PSNR');
+  assert.equal(perfect.provenance.averageToken, 'inf');
+  assert.equal(parseXpsnrReport('XPSNR y: inf u: 41.25 v: inf (minimum: 41.25)').value, 41.25);
+  assert.equal(parseXpsnrReport('XPSNR average: inf').value, 100);
+});

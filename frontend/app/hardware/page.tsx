@@ -1,3 +1,4 @@
+import { ArrowRight } from "lucide-react";
 import { fetchHardwareDirectory } from "../lib/api";
 import type { HardwareDirectory } from "../lib/types";
 import { pageMetadata } from "../lib/seo";
@@ -32,7 +33,7 @@ export default async function HardwarePage(_props: { searchParams?: Promise<Reco
           return <article key={item.id} className={styles.item}>
             <div className={styles.entityMain}><h2>{name}</h2><p>{subtitle}</p><p>{item.encoderCount} encoder{item.encoderCount === 1 ? "" : "s"} · {item.codecFamilies.map(codec => codec.toUpperCase()).join(", ")}</p></div>
             <div className={styles.counts}><span><strong>{item.acceptedCount.toLocaleString()}</strong> accepted</span><span><strong>{item.suspectCount.toLocaleString()}</strong> suspect</span><span>{item.configurationCount.toLocaleString()} configuration{item.configurationCount === 1 ? "" : "s"}</span></div>
-            <a className="btn" href={href} aria-label={`Browse results for ${name}`}>Browse results</a>
+            <a className="btn" href={href} aria-label={`Browse results for ${name}`}>Browse results <ArrowRight size={15} aria-hidden="true" /></a>
           </article>;
         })}
         {directory.items.length === 0 && <p className={styles.empty}>No hardware measurements are available yet. <a href="/run">Contribute a benchmark</a>.</p>}

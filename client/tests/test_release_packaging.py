@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import re
@@ -236,8 +237,16 @@ class ReleasePackagingTests(unittest.TestCase):
         for relative_path in ("packaging/macos/launcher.sh",
                               "packaging/macos/EncodingDB.command",
                               "packaging/linux/start.sh"):
-            mode = (root / relative_path).stat().st_mode
-            self.assertTrue(mode & 0o111, f"{relative_path} must stay executable")
+            if os.name == "nt":
+                # NTFS checkouts do not represent Unix executable bits.
+                entry = subprocess.check_output(
+                    ["git", "ls-files", "--stage", "--", relative_path], cwd=root, text=True,
+                    # Inspect the local index independently of injected CLI config.
+                    env={**os.environ, "GIT_CONFIG_COUNT": "0"})
+                self.assertTrue(entry.startswith("100755 "), relative_path)
+            else:
+                mode = (root / relative_path).stat().st_mode
+                self.assertTrue(mode & 0o111, f"{relative_path} must stay executable")
         macos_readme = (root / "packaging/macos/README-installer.txt").read_text(encoding="utf-8")
         self.assertIn("macOS 27", macos_readme)
         self.assertNotIn("macOS 11", macos_readme)

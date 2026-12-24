@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from scripts import macos_client_package as mcp
@@ -134,7 +135,8 @@ class MacosBundlePackagingTests(unittest.TestCase):
 
     def test_bundle_identity_and_launch_wiring(self) -> None:
         cli = self.write_stub_cli(self.root)
-        info = self.assemble(cli, self.root / "work")
+        with mock.patch.object(Path, "chmod", autospec=True, side_effect=Path.chmod) as chmod:
+            info = self.assemble(cli, self.root / "work")
         app = Path(info["appPath"])
         contents = app / "Contents"
         with (contents / "Info.plist").open("rb") as handle:
@@ -161,7 +163,9 @@ class MacosBundlePackagingTests(unittest.TestCase):
                            contents / "Resources" / "EncodingDB.command",
                            contents / "Resources" / "encodingdb"):
             self.assertTrue(executable.is_file(), str(executable))
-            self.assertTrue(executable.stat().st_mode & stat.S_IXUSR, str(executable))
+            chmod.assert_any_call(executable, 0o755)
+            if os.name == "posix":
+                self.assertTrue(executable.stat().st_mode & stat.S_IXUSR, str(executable))
         self.assertEqual((contents / "PkgInfo").read_bytes(), b"APPL????")
 
     def test_explicit_icon_source_is_embedded(self) -> None:

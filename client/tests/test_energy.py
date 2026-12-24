@@ -9,8 +9,12 @@ from client import energy
 class EnergyCollectorTests(unittest.TestCase):
     def test_collect_powercap_snapshot_labels_domains(self) -> None:
         with tempfile.TemporaryDirectory() as root:
-            pkg = os.path.join(root, "intel-rapl:0")
-            dram = os.path.join(root, "intel-rapl:0:0")
+            # Windows reserves colons for volume and alternate-stream syntax.
+            separator = "-" if os.name == "nt" else ":"
+            package_name = f"intel-rapl{separator}0"
+            dram_name = f"{package_name}{separator}0"
+            pkg = os.path.join(root, package_name)
+            dram = os.path.join(root, dram_name)
             os.makedirs(pkg, exist_ok=True)
             os.makedirs(dram, exist_ok=True)
             with open(os.path.join(pkg, "name"), "w", encoding="utf-8") as handle:
@@ -32,8 +36,8 @@ class EnergyCollectorTests(unittest.TestCase):
         self.assertEqual(
             [(item.domain, item.domainType) for item in snapshots],
             [
-                ("rapl:intel-rapl:0:package-0", "cpu-package"),
-                ("rapl:intel-rapl:0:0:dram", "dram"),
+                (f"rapl:{package_name}:package-0", "cpu-package"),
+                (f"rapl:{dram_name}:dram", "dram"),
             ],
         )
 

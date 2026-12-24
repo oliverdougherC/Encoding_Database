@@ -169,7 +169,7 @@ check_production_compose() {
     : > "$ROOT_DIR/.env"
     trap 'rm -f "$ROOT_DIR/.env"' EXIT
   fi
-  run_shell "ARTIFACT_UPLOAD_SECRET=release-preflight-placeholder APP_URL=https://release-preflight.invalid docker compose -f docker-compose.prod.yml config -q"
+  run_shell "POSTGRES_PASSWORD=release-preflight-placeholder ARTIFACT_UPLOAD_SECRET=release-preflight-placeholder APP_URL=https://release-preflight.invalid docker compose -f docker-compose.prod.yml config -q"
 }
 
 check_suite_contract() {
@@ -253,7 +253,8 @@ is_final_suite_not_frozen() {
     IFS= read -r first_line || true
     IFS= read -r second_line || true
   } < "$output_file"
-  [[ "$first_line" == "FINAL_TEST_SUITE_NOT_FROZEN" && -z "$second_line" ]]
+  # Windows Python writes CRLF even when launched by Git Bash.
+  [[ "${first_line%$'\r'}" == "FINAL_TEST_SUITE_NOT_FROZEN" && -z "$second_line" ]]
 }
 
 failures=0

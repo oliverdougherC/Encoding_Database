@@ -10,6 +10,14 @@ from client.hardware_monitor import HardwareMetrics
 from client import suite
 
 
+def _vmaf_process(report):
+    def execute(command, **kwargs):
+        with open(os.path.join(kwargs["cwd"], "vmaf.json"), "w", encoding="utf-8") as handle:
+            ffmpeg.json.dump(report, handle)
+        return mock.Mock(returncode=0)
+    return execute
+
+
 class EncodingRegressionTests(unittest.TestCase):
     def setUp(self) -> None:
         ffmpeg._VIDEO_PROBE_CACHE.clear()
@@ -22,21 +30,17 @@ class EncodingRegressionTests(unittest.TestCase):
         self.assertEqual(client_main.PROTOCOL_MINIMUM_CLIENT_VERSION, "client/0.3.0")
 
     def test_vmaf_passes_distorted_input_before_reference(self) -> None:
-        completed = mock.Mock(returncode=0, stdout=ffmpeg.json.dumps({'frames': [{'metrics': {'vmaf': 88.5}}] * 240}))
-        with mock.patch.object(ffmpeg, "_vmaf_filter_candidates", return_value=[{
-            "filter": "libvmaf=model='path=/tmp/test-vmaf.json':log_fmt=json:log_path=-",
-            "metricModelId": "vmaf-v1-sdr-1080p",
-        }]), \
-                mock.patch.object(ffmpeg, "probe_video_stream_metrics", return_value={"sourceFps": 24, "sourceFrameCount": 240}), \
-                mock.patch.object(ffmpeg.subprocess, "run", return_value=completed) as run_mock:
+        execute = _vmaf_process({"frames": [{"metrics": {"vmaf": 88.5}}] * 240})
+        with mock.patch.object(ffmpeg, "probe_video_stream_metrics", return_value={"sourceFps": 24, "sourceFrameCount": 240}), \
+                mock.patch.object(ffmpeg.subprocess, "run", side_effect=execute) as run_mock:
             score = ffmpeg.compute_vmaf("reference.mp4", "distorted.mp4")
 
         self.assertEqual(score, 88.5)
         self.assertEqual(run_mock.call_args.kwargs["stderr"], ffmpeg.subprocess.PIPE)
         cmd = run_mock.call_args.args[0]
         input_positions = [i for i, value in enumerate(cmd) if value == "-i"]
-        self.assertEqual(cmd[input_positions[0] + 1], "distorted.mp4")
-        self.assertEqual(cmd[input_positions[1] + 1], "reference.mp4")
+        self.assertEqual(cmd[input_positions[0] + 1], os.path.abspath("distorted.mp4"))
+        self.assertEqual(cmd[input_positions[1] + 1], os.path.abspath("reference.mp4"))
 
     def test_nvenc_presets_and_friendly_mapping_run_fast_to_slow(self) -> None:
         presets = [f"p{number}" for number in range(7, 0, -1)]
@@ -300,13 +304,9 @@ class EncodingRegressionTests(unittest.TestCase):
             ],
             "pooled_metrics": {"vmaf": {"mean": 95.0}},
         }
-        completed = mock.Mock(returncode=0, stdout=f"log noise\n{ffmpeg.json.dumps(vmaf_json)}\n")
-        with mock.patch.object(ffmpeg, "_vmaf_filter_candidates", return_value=[{
-            "filter": "libvmaf=model='path=/tmp/vmaf_v1.json':log_fmt=json:log_path=-",
-            "metricModelId": "vmaf-v1-sdr-1080p",
-        }]), \
-                mock.patch.object(ffmpeg, "probe_video_stream_metrics", return_value={"sourceFps": 24, "sourceFrameCount": 3}), \
-                mock.patch.object(ffmpeg.subprocess, "run", return_value=completed):
+        execute = _vmaf_process(vmaf_json)
+        with mock.patch.object(ffmpeg, "probe_video_stream_metrics", return_value={"sourceFps": 24, "sourceFrameCount": 3}), \
+                mock.patch.object(ffmpeg.subprocess, "run", side_effect=execute):
             metrics = ffmpeg.compute_vmaf_metrics("reference.mp4", "distorted.mp4")
 
         self.assertEqual(metrics["metricModelId"], "vmaf-v1-sdr-1080p")

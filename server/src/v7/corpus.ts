@@ -510,6 +510,7 @@ export function buildPublicCorpusRows(input: {
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, records]) => {
       const newestRecord = sortByCreatedDesc(records.map((record) => record.run))[0]!;
+      const newestAnalysis = records.find(record => record.run.id === newestRecord.id)?.analysis;
       const centerBasisRecords = buildCenterBasisRecords(records);
       const acceptedRecords = records.filter((record) => record.run.status === 'ACCEPTED' && record.analysis.status === 'COMPLETE');
       const suspectRecords = records.filter((record) => !(record.run.status === 'ACCEPTED' && record.analysis.status === 'COMPLETE'));
@@ -588,7 +589,7 @@ export function buildPublicCorpusRows(input: {
           formulaVersion: publicDerivedResult?.scoreContext.formulaVersion ?? null,
           scoreContextId: publicDerivedResult?.scoreContextId ?? null,
           referenceContextVersion: publicDerivedResult?.scoreContext.contextVersion ?? null,
-          analysisWorkerVersion: newestRecord.benchmarkProtocol.metricWorkerVersion || (records[0]?.analysis.analysisWorkerVersion ?? null),
+          analysisWorkerVersion: newestAnalysis?.analysisWorkerVersion || newestRecord.benchmarkProtocol.metricWorkerVersion || null,
         },
         status: {
           benchmarkProtocol: 'ACTIVE',

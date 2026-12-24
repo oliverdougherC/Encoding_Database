@@ -315,7 +315,8 @@ def test_protected_cache_reports_clear_error_without_partial_install(clip_env):
 
 def test_disk_exhaustion_gate_stops_before_any_transfer(clip_env, monkeypatch):
     server, cache, clip, manifest, clip_bytes = clip_env
-    monkeypatch.setenv(suite.SUITE_MIN_FREE_MB_ENV, "4194304")  # 4 TiB floor
+    monkeypatch.setenv(suite.SUITE_MIN_FREE_MB_ENV, "128")
+    monkeypatch.setattr(suite, "_suite_free_bytes", lambda path: 64 * 1024 * 1024)
     with pytest.raises(RuntimeError, match="bytes free"):
         suite.ensure_suite_clip(clip, cache_root=cache)
     assert server.requests == []

@@ -17,7 +17,7 @@ describe("frontend corpus proxy", () => {
     const response = await GET(new NextRequest("http://localhost:3000/api/corpus"));
     expect(response.status).toBe(503);
     await expect(response.json()).resolves.toMatchObject({
-      error: expect.stringContaining("ENABLE_QUERY_MOCK"),
+      error: "Benchmark service unavailable",
     });
   });
 

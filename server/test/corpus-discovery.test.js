@@ -14,7 +14,8 @@ async function withServer(fn) {
   finally { await new Promise(resolve => server.close(resolve)); }
 }
 
-test('coverage directory exposes accepted unscored final1080p corpus without a selected environment', async t => {
+test('coverage directory exposes fresh accepted unscored final1080p corpus without a selected environment', async t => {
+  let acceptedCount = 7n;
   let transactionUsed = false;
   const originalFind = prisma.derivedResult.findMany;
   const originalTransaction = prisma.$transaction;
@@ -25,7 +26,7 @@ test('coverage directory exposes accepted unscored final1080p corpus without a s
     transactionUsed = true;
     return fn({ $executeRaw: async () => 0, $queryRaw: async sql => {
       if ((sql.sql ?? sql.join('')).includes('PublicCorpusDirtyGroup')) return [{ pending: false }];
-      return [{ cpuModel: 'Fixture CPU', gpuModel: '', encoderCount: 2n, codecFamilies: ['h264'], acceptedCount: 7n, suspectCount: 2n, configurationCount: 4n }];
+      return [{ cpuModel: 'Fixture CPU', gpuModel: '', encoderCount: 2n, codecFamilies: ['h264'], acceptedCount, suspectCount: 2n, configurationCount: 4n }];
     } });
   };
   await withServer(async base => {
@@ -40,11 +41,15 @@ test('coverage directory exposes accepted unscored final1080p corpus without a s
     assert.equal(body.items[0].score, undefined);
     assert.equal(body.items[0].avgFps, undefined);
     assert.equal(transactionUsed, true);
+    acceptedCount = 8n;
+    const refreshed = await fetch(`${base}/analytics/hardware?mode=coverage`);
+    assert.equal(refreshed.status, 200);
+    assert.equal((await refreshed.json()).items[0].acceptedCount, 8, 'coverage cannot reuse a prior response after evidence changes');
     assert.equal(derivedCalls, 0);
   });
 });
 
-test('coverage rejects malformed/unsupported filters before querying and leaves legacy routes unchanged', async t => {
+test('coverage rejects malformed filters before querying and default score routes fail closed without public contexts', async t => {
   const originalFind = prisma.derivedResult.findMany;
   const originalTransaction = prisma.$transaction;
   t.after(() => { prisma.derivedResult.findMany = originalFind; prisma.$transaction = originalTransaction; });
@@ -60,7 +65,7 @@ test('coverage rejects malformed/unsupported filters before querying and leaves 
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), []);
     }
-    assert.equal(derivedCalls, 2);
+    assert.equal(derivedCalls, 0, 'an absent published context cannot query or expose any derived score');
   });
 });
 
